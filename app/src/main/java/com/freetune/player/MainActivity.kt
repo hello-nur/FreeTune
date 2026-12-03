@@ -127,6 +127,9 @@ class MainActivity : AppCompatActivity() {
         Pick("Rock") { AudiusSource.trending("Rock") },
         Pick("R&B") { AudiusSource.trending("R&B/Soul") },
         Pick("Acoustic") { AudiusSource.trending("Acoustic") },
+        Pick("DJ Mixes") { HearthisSource.popular() },
+        Pick("Bangla DJ") { HearthisSource.search("bangla") },
+        Pick("Classical") { CommonsSource.search("Mozart OR Bach OR Beethoven OR Chopin", 40) },
         Pick("Live concerts") { ArchiveSource.browse("collection:etree") },
         Pick("Old 78s") { ArchiveSource.browse("collection:georgeblood") },
     )
@@ -270,25 +273,41 @@ class MainActivity : AppCompatActivity() {
                     "free:q:${q.lowercase()}", "“$q”",
                     noResults = getString(R.string.free_not_found, q),
                 ) {
-                    // Songs from Audius first, then free albums/concerts from the Internet Archive.
-                    val results = java.util.concurrent.Executors.newFixedThreadPool(2).let { ex ->
-                        try {
-                            val songs = ex.submit(java.util.concurrent.Callable { AudiusSource.search(q) })
-                            val albums = ex.submit(java.util.concurrent.Callable { ArchiveSource.search(q) })
-                            val s1 = runCatching { songs.get() }
-                            val s2 = runCatching { albums.get() }
-                            if (s1.isFailure && s2.isFailure) throw (s1.exceptionOrNull() as? Exception ?: Exception("Search failed"))
-                            s1.getOrDefault(emptyList()) + s2.getOrDefault(emptyList()).take(15)
-                        } finally {
-                            ex.shutdown()
-                        }
-                    }
-                    results
+                    // All free sources at once: Audius, hearthis.at, Wikimedia Commons, Internet Archive.
+                    val r = parallel(
+                        listOf(
+                            { AudiusSource.search(q) },
+                            { HearthisSource.search(q) },
+                            { CommonsSource.search(q, 15) },
+                            { ArchiveSource.search(q) },
+                        )
+                    )
+                    mergeResults(r[0], r[1], r[2]) + r[3].take(15)
                 }
             }
             Tab.LIBRARY -> filterLibrary(q)
             Tab.LOCAL -> filterLocal(q)
         }
+    }
+
+    /**
+     * Mixes songs from several sources: mostly the first (best search), with the others
+     * woven in so every source shows up near the top. Removes duplicates by title+artist.
+     */
+    private fun mergeResults(vararg lists: List<Track>): List<Track> {
+        val out = ArrayList<Track>()
+        val seen = HashSet<String>()
+        val queues = lists.map { ArrayDeque(it) }
+        val pattern = intArrayOf(0, 0, 1, 0, 0, 1, 2) // 4 Audius : 2 hearthis : 1 Wikimedia
+        var i = 0
+        while (queues.any { it.isNotEmpty() }) {
+            val want = pattern[i++ % pattern.size].coerceAtMost(queues.size - 1)
+            val q = queues[want].takeIf { it.isNotEmpty() } ?: queues.first { it.isNotEmpty() }
+            val t = q.removeFirst()
+            if (seen.add(t.title.lowercase().trim() + "|" + t.subtitle.substringBefore(" · ").lowercase()))
+                out += t
+        }
+        return out
     }
 
     private fun filterLocal(q: String) {

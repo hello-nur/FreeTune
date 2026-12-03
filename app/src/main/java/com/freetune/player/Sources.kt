@@ -31,7 +31,7 @@ data class Track(
 /** Runs blocking tasks at the same time. Failed tasks give empty lists; throws only if all fail. */
 private val pool: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newCachedThreadPool()
 
-private fun parallel(tasks: List<() -> List<Track>>): List<List<Track>> {
+internal fun parallel(tasks: List<() -> List<Track>>): List<List<Track>> {
     val futures = tasks.map { t -> pool.submit(java.util.concurrent.Callable { t() }) }
     var firstError: Exception? = null
     val results = futures.map { f ->
@@ -64,6 +64,9 @@ internal fun keywords(q: String): List<String> {
 internal fun words(q: String): List<String> =
     q.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }.take(5)
 
+/** Identifies the app to music services (Wikimedia asks for a contact link). */
+const val USER_AGENT = "FreeTune/1.0 (Android; https://github.com/hello-nur/FreeTune)"
+
 private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
 private object Http {
@@ -79,7 +82,7 @@ private object Http {
 
     private fun getOnce(url: String, connectMs: Int): String {
         val c = URL(url).openConnection() as HttpURLConnection
-        c.setRequestProperty("User-Agent", "FreeTune/1.0 (Android)")
+        c.setRequestProperty("User-Agent", USER_AGENT)
         c.setRequestProperty("Accept", "application/json")
         c.connectTimeout = connectMs
         c.readTimeout = 25_000
@@ -329,7 +332,7 @@ object AudiusSource {
             out[key] = Track(
                 id = "audius:$id",
                 title = title,
-                subtitle = listOf(artist, if (duration > 0) "%d:%02d".format(mins, secs) else "")
+                subtitle = listOf(artist, if (duration > 0) "%d:%02d".format(mins, secs) else "", "Audius")
                     .filter { it.isNotBlank() }.joinToString(" · "),
                 uri = "$API/tracks/$id/stream?$APP",
                 art = art,
@@ -338,6 +341,94 @@ object AudiusSource {
             )
         }
         return out.values.toList()
+    }
+}
+
+private fun durationText(seconds: Int): String {
+    if (seconds <= 0) return ""
+    val h = seconds / 3600
+    val m = (seconds % 3600) / 60
+    val s = seconds % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+}
+
+/**
+ * hearthis.at: a music platform for artists and DJs (songs, remixes, DJ mixes) with a free
+ * public API. No key needed.
+ */
+object HearthisSource {
+    private const val API = "https://api-v2.hearthis.at"
+
+    fun search(query: String): List<Track> =
+        parse(Http.get("$API/search?t=${enc(query)}&type=tracks&page=1&count=30"))
+
+    fun popular(): List<Track> = parse(Http.get("$API/feed/?type=popular&page=1&count=40"))
+
+    private fun parse(body: String): List<Track> {
+        val arr = runCatching { JSONArray(body) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<Track>()
+        for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i) ?: continue
+            val stream = t.optString("stream_url")
+            val title = t.optString("title").trim()
+            if (!stream.startsWith("http") || title.isBlank()) continue
+            if (t.optBoolean("fan_exclusive_play", false) || t.optString("private") == "1") continue
+            val duration = t.optInt("duration", 0)
+            if (duration in 1..59) continue
+            val user = t.optJSONObject("user")?.optString("username").orEmpty().trim()
+            out += Track(
+                id = "hearthis:" + t.optString("id"),
+                title = title,
+                subtitle = listOf(user, durationText(duration), "hearthis")
+                    .filter { it.isNotBlank() }.joinToString(" · "),
+                uri = stream,
+                art = t.optString("artwork_url").takeIf { it.startsWith("http") },
+                kind = Kind.SONG,
+                rank = t.optInt("playback_count", 0),
+            )
+        }
+        return out
+    }
+}
+
+/**
+ * Wikimedia Commons: free and public-domain recordings (classical, folk, anthems,
+ * Creative Commons songs). No key needed.
+ */
+object CommonsSource {
+    private const val API = "https://commons.wikimedia.org/w/api.php"
+
+    fun search(query: String, limit: Int = 20): List<Track> {
+        val url = "$API?action=query&format=json&generator=search&gsrnamespace=6" +
+            "&gsrlimit=$limit&gsrsearch=${enc("$query filetype:audio")}" +
+            "&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiextmetadatafilter=Artist"
+        val pages = JSONObject(Http.get(url)).optJSONObject("query")?.optJSONObject("pages")
+            ?: return emptyList()
+        val found = ArrayList<Pair<Int, Track>>()
+        for (key in pages.keys()) {
+            val p = pages.optJSONObject(key) ?: continue
+            val info = p.optJSONArray("imageinfo")?.optJSONObject(0) ?: continue
+            val mime = info.optString("mime")
+            // Android can play these; MIDI and odd formats are skipped.
+            val playable = mime.startsWith("audio/") && !mime.contains("midi") || mime == "application/ogg"
+            if (!playable) continue
+            val fileUrl = info.optString("url")
+            if (!fileUrl.startsWith("http")) continue
+            val title = p.optString("title").removePrefix("File:")
+                .substringBeforeLast('.').replace('_', ' ').trim()
+            val artist = info.optJSONObject("extmetadata")?.optJSONObject("Artist")
+                ?.optString("value").orEmpty()
+                .replace(Regex("<[^>]+>"), "").replace(Regex("\\s+"), " ").trim().take(40)
+            found += p.optInt("index", 999) to Track(
+                id = "commons:" + p.optString("pageid"),
+                title = title,
+                subtitle = listOf(artist, "Wikimedia").filter { it.isNotBlank() }.joinToString(" · "),
+                uri = fileUrl,
+                art = null,
+                kind = Kind.SONG,
+            )
+        }
+        return found.sortedBy { it.first }.map { it.second }
     }
 }
 

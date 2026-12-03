@@ -44,7 +44,7 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
 
         val http = DefaultHttpDataSource.Factory()
-            .setUserAgent("FreeTune/1.0 (Android)")
+            .setUserAgent(USER_AGENT)
             .setAllowCrossProtocolRedirects(true) // many radio streams redirect http <-> https
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(20_000)
