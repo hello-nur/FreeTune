@@ -279,10 +279,11 @@ class MainActivity : AppCompatActivity() {
                             { AudiusSource.search(q) },
                             { HearthisSource.search(q) },
                             { CommonsSource.search(q, 15) },
+                            { JamendoSource.search(q) },
                             { ArchiveSource.search(q) },
                         )
                     )
-                    mergeResults(r[0], r[1], r[2]) + r[3].take(15)
+                    mergeResults(r[0], r[1], r[2], r[3]) + r[4].take(15)
                 }
             }
             Tab.LIBRARY -> filterLibrary(q)
@@ -298,7 +299,8 @@ class MainActivity : AppCompatActivity() {
         val out = ArrayList<Track>()
         val seen = HashSet<String>()
         val queues = lists.map { ArrayDeque(it) }
-        val pattern = intArrayOf(0, 0, 1, 0, 0, 1, 2) // 4 Audius : 2 hearthis : 1 Wikimedia
+        // Per 9 songs: 4 Audius, 2 hearthis, 2 Jamendo, 1 Wikimedia.
+        val pattern = intArrayOf(0, 0, 1, 3, 0, 0, 1, 3, 2)
         var i = 0
         while (queues.any { it.isNotEmpty() }) {
             val want = pattern[i++ % pattern.size].coerceAtMost(queues.size - 1)

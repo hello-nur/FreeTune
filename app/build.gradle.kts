@@ -15,6 +15,10 @@ android {
         val build = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionCode = build
         versionName = "1.0.$build"
+
+        // Free Jamendo key from the GitHub secret JAMENDO_CLIENT_ID (empty = Jamendo off).
+        val jamendo = System.getenv("JAMENDO_CLIENT_ID")?.trim().orEmpty()
+        buildConfigField("String", "JAMENDO_CLIENT_ID", "\"$jamendo\"")
     }
 
     // Permanent release key, supplied by GitHub secrets (see README). Keeping the same key
@@ -48,6 +52,7 @@ android {
     }
     buildFeatures {
         viewBinding = true
+        buildConfig = true
     }
 }
 

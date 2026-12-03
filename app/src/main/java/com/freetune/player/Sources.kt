@@ -432,6 +432,55 @@ object CommonsSource {
     }
 }
 
+/**
+ * Jamendo: about 600,000 free Creative Commons songs by independent artists.
+ * Needs a free client id (GitHub secret JAMENDO_CLIENT_ID); without it this source is off.
+ */
+object JamendoSource {
+    private const val API = "https://api.jamendo.com/v3.0/tracks/"
+    private val key get() = BuildConfig.JAMENDO_CLIENT_ID
+    val enabled get() = key.isNotBlank()
+
+    fun search(query: String): List<Track> {
+        if (!enabled) return emptyList()
+        return parse(Http.get("$API?client_id=$key&format=json&limit=30&audioformat=mp32&search=${enc(query)}"))
+    }
+
+    /** Most played this month, optionally for one genre tag (e.g. "pop", "chillout"). */
+    fun popular(tag: String? = null): List<Track> {
+        if (!enabled) return emptyList()
+        val t = tag?.let { "&tags=${enc(it)}" }.orEmpty()
+        return parse(Http.get("$API?client_id=$key&format=json&limit=50&audioformat=mp32&order=popularity_month$t"))
+    }
+
+    private fun parse(body: String): List<Track> {
+        val o = JSONObject(body)
+        val headers = o.optJSONObject("headers")
+        if (headers != null && headers.optString("status") == "failed") {
+            throw IOException("Jamendo: " + headers.optString("error_message").take(60))
+        }
+        val arr = o.optJSONArray("results") ?: return emptyList()
+        val out = ArrayList<Track>()
+        for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i) ?: continue
+            val audio = t.optString("audio")
+            val title = t.optString("name").trim()
+            if (!audio.startsWith("http") || title.isBlank()) continue
+            val duration = t.optInt("duration", 0)
+            out += Track(
+                id = "jamendo:" + t.optString("id"),
+                title = title,
+                subtitle = listOf(t.optString("artist_name").trim(), durationText(duration), "Jamendo")
+                    .filter { it.isNotBlank() }.joinToString(" · "),
+                uri = audio,
+                art = (t.optString("image").ifBlank { t.optString("album_image") }).takeIf { it.startsWith("http") },
+                kind = Kind.SONG,
+            )
+        }
+        return out
+    }
+}
+
 /** Music files already stored on the phone. */
 object LocalSource {
     fun load(context: Context): List<Track> {
