@@ -1,0 +1,225 @@
+package com.freetune.player
+
+import android.content.ContentUris
+import android.content.Context
+import android.provider.MediaStore
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+enum class Kind { RADIO, SONG, ALBUM }
+
+data class Track(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    /** Stream/file URI for RADIO and SONG; the Internet Archive identifier for ALBUM. */
+    val uri: String,
+    val art: String? = null,
+    val kind: Kind = Kind.SONG,
+)
+
+private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+private object Http {
+    fun get(url: String): String {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.setRequestProperty("User-Agent", "FreeTune/1.0 (Android)")
+        c.setRequestProperty("Accept", "application/json")
+        c.connectTimeout = 15_000
+        c.readTimeout = 25_000
+        c.instanceFollowRedirects = true
+        try {
+            val code = c.responseCode
+            if (code !in 200..299) throw IOException("Server returned $code")
+            return c.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            c.disconnect()
+        }
+    }
+}
+
+/**
+ * Live internet radio from radio-browser.info: a free, open, community directory of
+ * 50,000+ stations. No API key needed.
+ */
+object RadioSource {
+    private val servers = listOf(
+        "https://de1.api.radio-browser.info",
+        "https://nl1.api.radio-browser.info",
+        "https://at1.api.radio-browser.info",
+        "https://de2.api.radio-browser.info",
+    )
+    private const val COMMON = "hidebroken=true&order=clickcount&reverse=true&limit=100"
+
+    fun top() = fetch("/json/stations/search?$COMMON")
+    fun byTag(tag: String) = fetch("/json/stations/search?tag=${enc(tag)}&$COMMON")
+    fun byCountry(code: String) = fetch("/json/stations/search?countrycode=${enc(code)}&$COMMON")
+
+    fun search(query: String): List<Track> {
+        val byName = fetch("/json/stations/search?name=${enc(query)}&$COMMON")
+        return byName.ifEmpty { byTag(query.lowercase()) }
+    }
+
+    private fun fetch(path: String): List<Track> {
+        var lastError: Exception? = null
+        for (server in servers) {
+            try {
+                return parse(JSONArray(Http.get(server + path)))
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IOException("Radio directory unreachable")
+    }
+
+    private fun parse(arr: JSONArray): List<Track> {
+        val out = LinkedHashMap<String, Track>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val url = o.optString("url_resolved").ifBlank { o.optString("url") }
+            val name = o.optString("name").trim()
+            if (url.isBlank() || name.isBlank()) continue
+            val tags = o.optString("tags").split(',').map { it.trim() }.filter { it.isNotEmpty() }.take(3)
+            val subtitle = listOf(o.optString("country"), tags.joinToString(", "))
+                .filter { it.isNotBlank() }.joinToString(" · ")
+            val key = name.lowercase() + "|" + url
+            if (key in out) continue
+            out[key] = Track(
+                id = "radio:" + o.optString("stationuuid", url),
+                title = name,
+                subtitle = subtitle.ifBlank { "Live radio" },
+                uri = url,
+                art = o.optString("favicon").takeIf { it.startsWith("http") },
+                kind = Kind.RADIO,
+            )
+        }
+        return out.values.toList()
+    }
+}
+
+/**
+ * Free, legal music from the Internet Archive: live concerts (etree), netlabel releases,
+ * digitized 78rpm records and other freely shared recordings.
+ */
+object ArchiveSource {
+    private const val MUSIC_COLLECTIONS =
+        "collection:(etree OR netlabels OR georgeblood OR 78rpm OR audio_music OR opensource_audio)"
+
+    /** [lucene] is either the user's search text or a field query like `subject:jazz`. */
+    fun search(lucene: String): List<Track> {
+        val q = "($lucene) AND mediatype:audio AND $MUSIC_COLLECTIONS"
+        val url = "https://archive.org/advancedsearch.php?q=${enc(q)}" +
+            "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator" +
+            "&sort%5B%5D=${enc("downloads desc")}&rows=80&page=1&output=json"
+        val docs = JSONObject(Http.get(url)).getJSONObject("response").getJSONArray("docs")
+        val out = ArrayList<Track>()
+        for (i in 0 until docs.length()) {
+            val d = docs.getJSONObject(i)
+            val id = d.optString("identifier")
+            if (id.isBlank()) continue
+            out += Track(
+                id = "ia:$id",
+                title = d.optString("title").ifBlank { id },
+                subtitle = creatorOf(d).ifBlank { "Internet Archive" },
+                uri = id,
+                art = "https://archive.org/services/img/$id",
+                kind = Kind.ALBUM,
+            )
+        }
+        return out
+    }
+
+    /** All playable MP3 tracks inside one Archive item (album / concert). */
+    fun tracks(identifier: String): List<Track> {
+        val root = JSONObject(Http.get("https://archive.org/metadata/${enc(identifier)}"))
+        val meta = root.optJSONObject("metadata") ?: JSONObject()
+        val albumTitle = meta.optString("title").ifBlank { identifier }
+        val artist = creatorOf(meta).ifBlank { albumTitle }
+        val files = root.optJSONArray("files") ?: JSONArray()
+
+        val mp3s = ArrayList<JSONObject>()
+        for (i in 0 until files.length()) {
+            val f = files.getJSONObject(i)
+            if (f.optString("name").endsWith(".mp3", ignoreCase = true)) mp3s += f
+        }
+        if (mp3s.isEmpty()) return emptyList()
+
+        // Items often hold the same songs at several bitrates; keep one copy of each.
+        val preferred = listOf("VBR MP3", "320Kbps MP3", "256Kbps MP3", "192Kbps MP3",
+            "128Kbps MP3", "64Kbps MP3")
+        val formats = mp3s.map { it.optString("format") }.toSet()
+        val chosen = preferred.firstOrNull { it in formats }
+        val picked = if (chosen != null) mp3s.filter { it.optString("format") == chosen } else mp3s
+
+        val art = "https://archive.org/services/img/$identifier"
+        return picked
+            .sortedWith(compareBy<JSONObject>({ trackNo(it) }, { it.optString("name") }))
+            .take(300)
+            .map { f ->
+                val name = f.optString("name")
+                val path = name.split('/').joinToString("/") { enc(it).replace("+", "%20") }
+                Track(
+                    id = "ia:$identifier/$name",
+                    title = f.optString("title").ifBlank { name.substringAfterLast('/').substringBeforeLast('.') },
+                    subtitle = f.optString("creator").ifBlank { f.optString("artist").ifBlank { artist } },
+                    uri = "https://archive.org/download/$identifier/$path",
+                    art = art,
+                    kind = Kind.SONG,
+                )
+            }
+    }
+
+    private fun trackNo(f: JSONObject): Int =
+        Regex("\\d+").find(f.optString("track"))?.value?.toIntOrNull() ?: Int.MAX_VALUE
+
+    private fun creatorOf(o: JSONObject): String {
+        o.optJSONArray("creator")?.let { arr ->
+            return (0 until arr.length()).joinToString(", ") { arr.optString(it) }
+        }
+        return o.optString("creator")
+    }
+}
+
+/** Music files already stored on the phone. */
+object LocalSource {
+    fun load(context: Context): List<Track> {
+        val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.ALBUM_ID,
+        )
+        val out = ArrayList<Track>()
+        context.contentResolver.query(
+            uri, projection, "${MediaStore.Audio.Media.IS_MUSIC} != 0", null,
+            "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
+        )?.use { c ->
+            val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+            val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+            val albumCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+            val albumIdCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
+            while (c.moveToNext()) {
+                val id = c.getLong(idCol)
+                val artist = c.getString(artistCol)?.takeUnless { it == "<unknown>" }.orEmpty()
+                val album = c.getString(albumCol).orEmpty()
+                out += Track(
+                    id = "local:$id",
+                    title = c.getString(titleCol) ?: "Unknown",
+                    subtitle = listOf(artist, album).filter { it.isNotBlank() }.joinToString(" · ")
+                        .ifBlank { "On this phone" },
+                    uri = ContentUris.withAppendedId(uri, id).toString(),
+                    art = "content://media/external/audio/albumart/${c.getLong(albumIdCol)}",
+                    kind = Kind.SONG,
+                )
+            }
+        }
+        return out
+    }
+}
