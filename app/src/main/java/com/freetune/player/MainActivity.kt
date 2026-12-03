@@ -14,11 +14,14 @@ import android.text.TextWatcher
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.PopupMenu
 import androidx.core.content.ContextCompat
 import androidx.core.widget.ImageViewCompat
 import androidx.lifecycle.lifecycleScope
@@ -33,6 +36,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import coil.load
 import com.freetune.player.databinding.ActivityMainBinding
 import com.google.android.material.chip.Chip
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -42,13 +46,20 @@ import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
-    private enum class Tab { RADIO, FREE, LOCAL }
+    private enum class Tab { RADIO, FREE, LIBRARY, LOCAL }
 
     /** A quick-pick genre/category button and the search it runs. */
     private class Pick(val label: String, val load: () -> List<Track>)
 
     private lateinit var b: ActivityMainBinding
-    private val adapter = TrackAdapter { pos -> onItemClicked(pos) }
+    private val adapter = TrackAdapter(
+        onClick = { pos -> onItemClicked(pos) },
+        onFavorite = { pos -> toggleFavoriteAt(pos) },
+        onMore = { pos, anchor -> showItemMenu(pos, anchor) },
+    )
+
+    /** The Library playlist currently open (or Favourites), if any. */
+    private var openPlaylistId: String? = null
     private val ui = Handler(Looper.getMainLooper())
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
@@ -156,6 +167,7 @@ class MainActivity : AppCompatActivity() {
             when (item.itemId) {
                 R.id.nav_radio -> selectTab(Tab.RADIO)
                 R.id.nav_free -> selectTab(Tab.FREE)
+                R.id.nav_library -> selectTab(Tab.LIBRARY)
                 R.id.nav_local -> selectTab(Tab.LOCAL)
             }
             true
@@ -166,13 +178,13 @@ class MainActivity : AppCompatActivity() {
         setupPlayerControls()
 
         b.empty.setOnClickListener { if (adapter.items.isEmpty()) emptyAction?.invoke() }
-        b.header.setOnClickListener { if (albumParent != null) closeAlbum() }
+        b.header.setOnClickListener { if (albumParent != null || openPlaylistId != null) closeAlbum() }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
                     b.np.root.visibility == View.VISIBLE -> hideNowPlaying()
-                    albumParent != null -> closeAlbum()
+                    albumParent != null || openPlaylistId != null -> closeAlbum()
                     // Go to background instead of closing, so music keeps playing.
                     else -> moveTaskToBack(true)
                 }
@@ -186,7 +198,8 @@ class MainActivity : AppCompatActivity() {
             askNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        selectTab(Tab.RADIO)
+        LibraryStore.init(this)
+        selectTab(Tab.FREE)
     }
 
     override fun onStart() {
@@ -233,6 +246,7 @@ class MainActivity : AppCompatActivity() {
                 val q = s?.toString()?.trim().orEmpty()
                 when {
                     tab == Tab.LOCAL -> filterLocal(q)
+                    tab == Tab.LIBRARY -> filterLibrary(q)
                     q.isEmpty() -> currentPick[tab]?.let { runPick(it) }
                     q.length >= 2 -> ui.postDelayed(typingSearch, 650)
                 }
@@ -272,6 +286,7 @@ class MainActivity : AppCompatActivity() {
                     results
                 }
             }
+            Tab.LIBRARY -> filterLibrary(q)
             Tab.LOCAL -> filterLocal(q)
         }
     }
@@ -294,6 +309,7 @@ class MainActivity : AppCompatActivity() {
     private fun selectTab(newTab: Tab) {
         tab = newTab
         albumParent = null
+        openPlaylistId = null
         ui.removeCallbacks(typingSearch)
         suppressWatcher = true
         b.searchInput.setText("")
@@ -302,13 +318,14 @@ class MainActivity : AppCompatActivity() {
             when (newTab) {
                 Tab.RADIO -> R.string.search_radio
                 Tab.FREE -> R.string.search_free
+                Tab.LIBRARY -> R.string.search_library
                 Tab.LOCAL -> R.string.search_local
             }
         )
         val picks = when (newTab) {
             Tab.RADIO -> radioPicks
             Tab.FREE -> freePicks
-            Tab.LOCAL -> emptyList()
+            Tab.LIBRARY, Tab.LOCAL -> emptyList()
         }
         buildChips(picks)
 
@@ -316,6 +333,7 @@ class MainActivity : AppCompatActivity() {
         val saved = tabState[newTab]
         when {
             newTab == Tab.LOCAL -> openLocal()
+            newTab == Tab.LIBRARY -> showLibrary()
             saved != null -> {
                 loadJob?.cancel()
                 ++loadSeq
@@ -435,7 +453,7 @@ class MainActivity : AppCompatActivity() {
             b.empty.visibility = View.VISIBLE
         } else {
             b.empty.visibility = View.GONE
-            if (albumParent == null && tab != Tab.LOCAL) tabState[tab] = header.orEmpty() to items
+            if (albumParent == null && tab != Tab.LOCAL && tab != Tab.LIBRARY) tabState[tab] = header.orEmpty() to items
         }
     }
 
@@ -459,12 +477,251 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- Library: favourites & playlists ----------
+
+    private fun showLibrary() {
+        loadJob?.cancel()
+        ++loadSeq
+        b.progress.visibility = View.GONE
+        emptyAction = null
+        openPlaylistId = null
+        val entries = ArrayList<Track>()
+        entries += Track(
+            "lib:new", getString(R.string.new_playlist), "Create your own playlist",
+            TrackAdapter.NEW_PLAYLIST, null, Kind.PLAYLIST,
+        )
+        entries += Track(
+            "lib:fav", getString(R.string.favourites), countText(LibraryStore.favorites.size),
+            LibraryStore.FAVORITES, null, Kind.PLAYLIST,
+        )
+        LibraryStore.playlists.forEach { p ->
+            entries += Track(
+                "lib:pl:${p.id}", p.name, countText(p.tracks.size), p.id,
+                p.tracks.firstOrNull { it.art != null }?.art, Kind.PLAYLIST,
+            )
+        }
+        showList(entries, header = getString(R.string.tab_library))
+    }
+
+    private fun countText(n: Int) = if (n == 1) "1 song" else "$n songs"
+
+    private fun openPlaylist(id: String) {
+        openPlaylistId = id
+        emptyAction = null
+        showList(
+            LibraryStore.tracksOf(id), getString(R.string.playlist_empty),
+            header = "◀  ${LibraryStore.nameOf(id)}",
+        )
+    }
+
+    /** Re-draws the current Library view after a change, keeping the scroll position. */
+    private fun refreshLibraryView() {
+        if (tab != Tab.LIBRARY || !b.searchInput.text.isNullOrEmpty()) {
+            adapter.notifyDataSetChanged()
+            return
+        }
+        val id = openPlaylistId
+        if (id == null) {
+            showLibrary()
+            return
+        }
+        val tracks = LibraryStore.tracksOf(id)
+        adapter.items = tracks
+        b.empty.text = getString(R.string.playlist_empty)
+        b.empty.visibility = if (tracks.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun filterLibrary(q: String) {
+        if (q.isEmpty()) {
+            val id = openPlaylistId
+            if (id != null) openPlaylist(id) else showLibrary()
+            return
+        }
+        openPlaylistId = null
+        val ws = words(q)
+        val hits = LibraryStore.allTracks().filter { t ->
+            val text = (t.title + " " + t.subtitle).lowercase()
+            ws.all { text.contains(it) }
+        }
+        showList(hits, getString(R.string.library_empty_search), header = "“$q”")
+    }
+
+    private fun toggleFavoriteAt(position: Int) {
+        val t = adapter.items.getOrNull(position) ?: return
+        toggleFavorite(t)
+    }
+
+    private fun toggleFavorite(t: Track) {
+        val nowFav = LibraryStore.toggleFavorite(t)
+        Toast.makeText(
+            this, if (nowFav) "Added to Favourites" else "Removed from Favourites", Toast.LENGTH_SHORT
+        ).show()
+        refreshLibraryView()
+        updatePlayerViews()
+    }
+
+    private fun showItemMenu(position: Int, anchor: View) {
+        val t = adapter.items.getOrNull(position) ?: return
+        if (t.kind == Kind.PLAYLIST) {
+            showPlaylistMenu(t, anchor)
+            return
+        }
+        val inPlaylist = openPlaylistId
+        val menu = PopupMenu(this, anchor)
+        menu.menu.add(0, 1, 0, "Play next")
+        menu.menu.add(0, 2, 1, "Add to queue")
+        menu.menu.add(0, 3, 2, "Add to playlist…")
+        menu.menu.add(0, 4, 3, if (LibraryStore.isFavorite(t.id)) "Remove from Favourites" else "Add to Favourites")
+        if (inPlaylist != null) {
+            menu.menu.add(0, 5, 4, "Remove from “${LibraryStore.nameOf(inPlaylist)}”")
+        }
+        menu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> playNext(t)
+                2 -> addToQueue(t)
+                3 -> pickPlaylistFor(t)
+                4 -> toggleFavorite(t)
+                5 -> inPlaylist?.let {
+                    LibraryStore.removeFromPlaylist(it, t.id)
+                    refreshLibraryView()
+                }
+            }
+            true
+        }
+        menu.show()
+    }
+
+    private fun showPlaylistMenu(entry: Track, anchor: View) {
+        val id = entry.uri
+        val menu = PopupMenu(this, anchor)
+        menu.menu.add(0, 1, 0, "Play all")
+        menu.menu.add(0, 2, 1, "Rename")
+        menu.menu.add(0, 3, 2, "Delete")
+        menu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> LibraryStore.tracksOf(id).let { if (it.isNotEmpty()) playQueue(it, 0) }
+                2 -> askName("Rename playlist", "Rename", LibraryStore.nameOf(id)) { name ->
+                    LibraryStore.renamePlaylist(id, name)
+                    refreshLibraryView()
+                }
+                3 -> MaterialAlertDialogBuilder(this)
+                    .setTitle("Delete “${LibraryStore.nameOf(id)}”?")
+                    .setMessage("The playlist is removed. The songs themselves are not affected.")
+                    .setPositiveButton("Delete") { _, _ ->
+                        LibraryStore.deletePlaylist(id)
+                        refreshLibraryView()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            true
+        }
+        menu.show()
+    }
+
+    private fun pickPlaylistFor(t: Track) {
+        val lists = LibraryStore.playlists.toList()
+        val names = arrayOf("＋  New playlist") + lists.map { it.name }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Add to playlist")
+            .setItems(names) { _, which ->
+                if (which == 0) {
+                    askNewPlaylist { p -> addTo(p, t) }
+                } else {
+                    addTo(lists[which - 1], t)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun addTo(p: Playlist, t: Track) {
+        val added = LibraryStore.addToPlaylist(p.id, t)
+        Toast.makeText(
+            this, if (added) "Added to “${p.name}”" else "Already in “${p.name}”", Toast.LENGTH_SHORT
+        ).show()
+        refreshLibraryView()
+    }
+
+    private fun askNewPlaylist(onCreated: (Playlist) -> Unit) {
+        askName(getString(R.string.new_playlist), "Create", "") { name ->
+            val p = LibraryStore.createPlaylist(name)
+            onCreated(p)
+        }
+    }
+
+    private fun askName(title: String, action: String, initial: String, onOk: (String) -> Unit) {
+        val input = EditText(this).apply {
+            setText(initial)
+            setSelection(initial.length)
+            hint = "Playlist name"
+            setSingleLine(true)
+        }
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val box = FrameLayout(this).apply {
+            setPadding(pad, pad / 2, pad, 0)
+            addView(input)
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton(action) { _, _ ->
+                val name = input.text?.toString()?.trim().orEmpty()
+                if (name.isNotEmpty()) onOk(name)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+        input.requestFocus()
+    }
+
+    private fun playNext(t: Track) {
+        val c = controller ?: return
+        if (c.mediaItemCount == 0) {
+            playQueue(listOf(t), 0)
+            return
+        }
+        c.addMediaItem((c.currentMediaItemIndex + 1).coerceAtMost(c.mediaItemCount), t.toMediaItem())
+        Toast.makeText(this, "Plays next", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun addToQueue(t: Track) {
+        val c = controller ?: return
+        if (c.mediaItemCount == 0) {
+            playQueue(listOf(t), 0)
+            return
+        }
+        c.addMediaItem(t.toMediaItem())
+        Toast.makeText(this, "Added to queue", Toast.LENGTH_SHORT).show()
+    }
+
+    /** The song playing now, as a Track (for favourites and playlists). */
+    private fun currentTrack(): Track? {
+        val item = controller?.currentMediaItem ?: return null
+        val uri = item.requestMetadata.mediaUri?.toString()
+            ?: item.localConfiguration?.uri?.toString() ?: return null
+        val md = item.mediaMetadata
+        return Track(
+            id = item.mediaId,
+            title = md.title?.toString().orEmpty(),
+            subtitle = md.artist?.toString().orEmpty(),
+            uri = uri,
+            art = md.artworkUri?.toString(),
+            kind = if (item.mediaId.startsWith("radio:")) Kind.RADIO else Kind.SONG,
+        )
+    }
+
     // ---------- Albums ----------
 
     private fun onItemClicked(position: Int) {
         val items = adapter.items
         val track = items.getOrNull(position) ?: return
-        if (track.kind == Kind.ALBUM) openAlbum(track) else playQueue(items, position)
+        when (track.kind) {
+            Kind.ALBUM -> openAlbum(track)
+            Kind.PLAYLIST ->
+                if (track.uri == TrackAdapter.NEW_PLAYLIST) askNewPlaylist { showLibrary() }
+                else openPlaylist(track.uri)
+            else -> playQueue(items, position)
+        }
     }
 
     private fun openAlbum(album: Track) {
@@ -494,6 +751,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun closeAlbum() {
+        if (openPlaylistId != null) {
+            openPlaylistId = null
+            showLibrary()
+            return
+        }
         val parent = albumParent ?: return
         albumParent = null
         showList(parent.second, header = parent.first)
@@ -544,6 +806,8 @@ class MainActivity : AppCompatActivity() {
 
         val np = b.np
         np.npClose.setOnClickListener { hideNowPlaying() }
+        np.npFav.setOnClickListener { currentTrack()?.let { toggleFavorite(it) } }
+        np.npAddTo.setOnClickListener { currentTrack()?.let { pickPlaylistFor(it) } }
         np.npPlay.setOnClickListener { togglePlay() }
         np.npNext.setOnClickListener { skipNext() }
         np.npPrev.setOnClickListener { controller?.seekToPrevious() }
@@ -677,6 +941,9 @@ class MainActivity : AppCompatActivity() {
         )
         ImageViewCompat.setImageTintList(np.npRepeat, ColorStateList.valueOf(if (c.repeatMode == Player.REPEAT_MODE_OFF) off else on))
         np.npNext.alpha = if (c.hasNextMediaItem()) 1f else 0.35f
+        val fav = LibraryStore.isFavorite(item.mediaId)
+        np.npFav.setImageResource(if (fav) R.drawable.ic_heart else R.drawable.ic_heart_outline)
+        ImageViewCompat.setImageTintList(np.npFav, ColorStateList.valueOf(if (fav) on else ContextCompat.getColor(this, R.color.text_primary)))
         updateProgress()
     }
 

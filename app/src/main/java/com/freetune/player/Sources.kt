@@ -10,7 +10,11 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-enum class Kind { RADIO, SONG, ALBUM }
+/**
+ * RADIO = live station, SONG = playable track, ALBUM = Internet Archive album to open,
+ * PLAYLIST = an entry in the Library tab (Favourites, a playlist, or "New playlist").
+ */
+enum class Kind { RADIO, SONG, ALBUM, PLAYLIST }
 
 data class Track(
     val id: String,
