@@ -25,12 +25,22 @@ data class Track(
 private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
 private object Http {
+    /** GET with one automatic retry, for slow or flaky mobile connections. */
     fun get(url: String): String {
+        return try {
+            getOnce(url)
+        } catch (e: IOException) {
+            Thread.sleep(800)
+            getOnce(url)
+        }
+    }
+
+    private fun getOnce(url: String): String {
         val c = URL(url).openConnection() as HttpURLConnection
         c.setRequestProperty("User-Agent", "FreeTune/1.0 (Android)")
         c.setRequestProperty("Accept", "application/json")
         c.connectTimeout = 15_000
-        c.readTimeout = 25_000
+        c.readTimeout = 30_000
         c.instanceFollowRedirects = true
         try {
             val code = c.responseCode
@@ -102,16 +112,18 @@ object RadioSource {
 }
 
 /**
- * Free, legal music from the Internet Archive: live concerts (etree), netlabel releases,
- * digitized 78rpm records and other freely shared recordings.
+ * Free, legal music from the Internet Archive's curated collections only: the Live Music
+ * Archive (etree, taping-friendly bands), netlabel releases (Creative Commons) and digitized
+ * 78rpm records. Open user-upload collections are excluded because they contain copyrighted
+ * songs uploaded without permission.
  */
 object ArchiveSource {
-    private const val MUSIC_COLLECTIONS =
-        "collection:(etree OR netlabels OR georgeblood OR 78rpm OR audio_music OR opensource_audio)"
+    private const val MUSIC_COLLECTIONS = "collection:(etree OR netlabels OR georgeblood OR 78rpm)"
 
     /** [lucene] is either the user's search text or a field query like `subject:jazz`. */
     fun search(lucene: String): List<Track> {
-        val q = "($lucene) AND mediatype:audio AND $MUSIC_COLLECTIONS"
+        // Live Music Archive concerts use mediatype "etree", everything else "audio".
+        val q = "($lucene) AND mediatype:(audio OR etree) AND $MUSIC_COLLECTIONS"
         val url = "https://archive.org/advancedsearch.php?q=${enc(q)}" +
             "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator" +
             "&sort%5B%5D=${enc("downloads desc")}&rows=80&page=1&output=json"

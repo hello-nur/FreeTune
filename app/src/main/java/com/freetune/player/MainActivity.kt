@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     private var tab = Tab.RADIO
     private var loadJob: Job? = null
     private var loadSeq = 0
+    private var lastLoad: (() -> Unit)? = null
     private var localAll: List<Track> = emptyList()
 
     /** When an Archive album is open, the search results to return to on Back. */
@@ -83,7 +84,7 @@ class MainActivity : AppCompatActivity() {
         Pick("Blues") { ArchiveSource.search("subject:blues") },
         Pick("Classical") { ArchiveSource.search("subject:classical") },
         Pick("Ambient") { ArchiveSource.search("subject:ambient") },
-        Pick("Bengali") { ArchiveSource.search("bengali OR bangla") },
+        Pick("Bengali 78s") { ArchiveSource.search("bengali OR bangla") },
     )
 
     private val askAudioPermission =
@@ -130,6 +131,7 @@ class MainActivity : AppCompatActivity() {
         }
         b.searchButton.setOnClickListener { runSearch() }
 
+        b.empty.setOnClickListener { if (adapter.items.isEmpty()) lastLoad?.invoke() }
         b.header.setOnClickListener { if (albumParent != null) onBackPressedDispatcher.onBackPressed() }
         b.miniPlay.setOnClickListener { togglePlay() }
         b.miniNext.setOnClickListener { controller?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() } }
@@ -234,23 +236,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun load(header: String, block: () -> List<Track>) {
+        lastLoad = { load(header, block) }
         loadJob?.cancel()
         b.progress.visibility = View.VISIBLE
         b.empty.visibility = View.GONE
-        val forTab = tab
         val seq = ++loadSeq
         loadJob = lifecycleScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { block() }
-                if (tab == forTab) showList(result, header = header)
+                if (seq == loadSeq) showList(result, header = header)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (tab == forTab) showList(emptyList(), getString(R.string.load_failed))
+                // Only the newest request may show an error; older ones were replaced.
+                if (seq == loadSeq) showList(emptyList(), errorText(e))
             } finally {
                 if (seq == loadSeq) b.progress.visibility = View.GONE
             }
         }
+    }
+
+    private fun errorText(e: Exception): String {
+        val reason = when (e) {
+            is java.net.SocketTimeoutException -> "the server took too long"
+            is java.net.UnknownHostException -> "no internet connection"
+            else -> e.message?.take(60) ?: e.javaClass.simpleName
+        }
+        return getString(R.string.load_failed) + "\n(" + reason + ")"
     }
 
     private fun showList(items: List<Track>, emptyMessage: String? = null, header: String? = null) {
@@ -302,13 +314,14 @@ class MainActivity : AppCompatActivity() {
         loadJob = lifecycleScope.launch {
             try {
                 val tracks = withContext(Dispatchers.IO) { ArchiveSource.tracks(album.uri) }
+                if (seq != loadSeq) return@launch
                 albumParent = parentHeader to parentItems
                 showList(tracks, getString(R.string.album_empty), header = "◀  ${album.title}")
                 if (tracks.isNotEmpty()) playQueue(tracks, 0)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Toast.makeText(this@MainActivity, R.string.load_failed, Toast.LENGTH_LONG).show()
+                if (seq == loadSeq) Toast.makeText(this@MainActivity, errorText(e), Toast.LENGTH_LONG).show()
             } finally {
                 if (seq == loadSeq) b.progress.visibility = View.GONE
             }
