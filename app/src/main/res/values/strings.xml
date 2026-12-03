@@ -27,7 +27,7 @@
     <string name="shuffle">Shuffle</string>
     <string name="repeat">Repeat</string>
     <string name="live">LIVE</string>
-    <string name="free_not_found">Nothing found for “%1$s”. Try the song name, the artist name, or fewer words.</string>
+    <string name="free_not_found">No free version of “%1$s” found.\n\nFree sources only have songs that artists or fans uploaded, so some famous songs aren\'t there. Try a different spelling or the singer\'s name.</string>
     <string name="free_radio_instead">No free recordings for “%1$s”. Live stations instead:</string>
     <string name="free_plus_radio">“%1$s”: free recordings, then live stations</string>
     <string name="tab_library">Library</string>
@@ -40,4 +40,5 @@
     <string name="playlist_empty">No songs here yet.\n\nTap ♡ on any song to add it to Favourites, or ⋮ → Add to playlist.</string>
     <string name="library_empty_search">Nothing in your library matches that.</string>
     <string name="searching">“%1$s” · searching more…</string>
+    <string name="only_remixes">“%1$s” · only remix/DJ versions found</string>
 </resources>

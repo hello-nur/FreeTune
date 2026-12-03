@@ -316,9 +316,14 @@ class MainActivity : AppCompatActivity() {
         var lastError: Exception? = null
         val deadline = System.currentTimeMillis() + 10_000
 
-        fun merged(): List<Track> =
-            rankSongs(q, mergeResults(results[0].orEmpty(), results[1].orEmpty(), results[2].orEmpty(), results[3].orEmpty())) +
-                results[4].orEmpty().take(15)
+        var onlyRemixes = false
+        fun merged(): List<Track> {
+            val r = rankSongs(q, mergeResults(results[0].orEmpty(), results[1].orEmpty(), results[2].orEmpty(), results[3].orEmpty()))
+            onlyRemixes = r.onlyRemixes
+            // Archive albums: keep only ones whose title matches too.
+            val albums = rankSongs(q, results[4].orEmpty()).songs.take(15)
+            return r.songs + albums
+        }
 
         loadJob = lifecycleScope.launch {
             var shownAny = false
@@ -364,8 +369,9 @@ class MainActivity : AppCompatActivity() {
                 else showList(emptyList(), getString(R.string.free_not_found, q))
             } else {
                 putCache(key, m)
-                tabState[tab] = header to m
-                b.header.text = header
+                val h = if (onlyRemixes) getString(R.string.only_remixes, q) else header
+                tabState[tab] = h to m
+                b.header.text = h
             }
         }
     }
@@ -377,45 +383,101 @@ class MainActivity : AppCompatActivity() {
         "cover", "karaoke", "ringtone", "status", "lofi", "lo-fi", "trap", "flip",
     )
 
-    /**
-     * Orders search results so the original song comes first: titles that match the search
-     * words rank higher, while remixes, DJ edits and long mixes go to the bottom (unless the
-     * search itself asks for them, e.g. "bangla dj remix").
-     */
-    private fun rankSongs(query: String, songs: List<Track>): List<Track> {
-        val qLower = query.lowercase()
-        val kws = keywords(query)
-        val unwanted = remixWords.filter { w -> !qLower.contains(w) }
-        val wantsLong = listOf("mix", "set", "live", "concert", "podcast").any { qLower.contains(it) }
+    /** Result of filtering and ordering search results. */
+    private class Ranked(val songs: List<Track>, val onlyRemixes: Boolean)
 
-        // One pattern for all unwanted words, matched as whole words.
+    /** Splits text into lowercase words (letters/digits in any script). */
+    private fun tokens(text: String): List<String> =
+        text.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+
+    /**
+     * Makes different spellings of the same Hindi/Bangla word match:
+     * "naa"/"nah"/"na", "kehna"/"kahna" stay close, "kabhi"/"kabi", "w"/"v", "ee"/"i", "oo"/"u".
+     */
+    private fun norm(word: String): String {
+        var x = word.lowercase()
+            .replace("ee", "i").replace("oo", "u").replace("ph", "f").replace('w', 'v')
+            .replace("h", "")
+        val sb = StringBuilder()
+        for (c in x) if (sb.isEmpty() || sb.last() != c) sb.append(c) // "naa" -> "na"
+        x = sb.toString()
+        return x.ifEmpty { word.lowercase() }
+    }
+
+    /** True if a search word matches one of the title's words (same word, or a prefix of it). */
+    private fun wordMatches(q: String, titleWords: List<String>): Boolean = titleWords.any { t ->
+        t == q || (q.length >= 3 && t.startsWith(q)) || (t.length >= 3 && q.startsWith(t) && q.length - t.length <= 1) ||
+            // one-letter vowel difference, e.g. "kehna"/"kahna"
+            (q.length >= 4 && q.length == t.length && q.zip(t).count { (a, b) -> a != b } == 1 &&
+                q.zip(t).first { (a, b) -> a != b }.let { (a, b) -> a in "aeiou" && b in "aeiou" })
+    }
+
+    /** Words that mark remixes, DJ edits and re-uploads rather than the original song. */
+    private val remixWords = listOf(
+        "remix", "rmx", "dj", "mix", "mixtape", "mashup", "edit", "bootleg", "slowed", "reverb",
+        "sped up", "speed up", "nightcore", "8d", "bass boost", "bass boosted", "jhankar", "jhankar beats",
+        "cover", "karaoke", "ringtone", "status", "lofi", "lo-fi", "trap", "flip", "vdj",
+    )
+
+    /**
+     * Keeps only songs whose title/artist match most of the search words (spelling-tolerant),
+     * then orders them so the original comes first and remixes, DJ edits and long mixes last,
+     * unless the search itself asks for them (e.g. "bangla dj remix").
+     */
+    /** Style/language words: searching only these means "songs of this kind", not a title. */
+    private val styleWords = setOf(
+        "bangla", "bengali", "hindi", "english", "urdu", "punjabi", "tamil", "telugu", "arabic", "nepali",
+        "lofi", "lo", "fi", "rock", "pop", "jazz", "blues", "edm", "electronic", "hiphop", "hip", "hop", "rap",
+        "classical", "romantic", "sad", "love", "chill", "party", "dance", "acoustic", "instrumental", "folk",
+        "sufi", "qawwali", "islamic", "nasheed", "devotional", "bollywood", "kpop", "metal", "reggae", "trance",
+        "house", "techno", "ambient", "piano", "guitar", "relax", "relaxing", "sleep", "study", "workout", "old",
+    )
+
+    private fun rankSongs(query: String, songs: List<Track>): Ranked {
+        val qLower = query.lowercase()
+        val rawWords = keywords(query)
+        val qWords = rawWords.map { norm(it) }.distinct()
+        val n = qWords.size
+        // Only style words (e.g. "bangla", "sad hindi") -> show everything, just ordered.
+        val styleOnly = rawWords.all { it in styleWords }
+        val need = when {
+            styleOnly -> 0
+            n <= 2 -> n
+            else -> kotlin.math.ceil(n * 0.75).toInt()
+        }
+        val unwanted = remixWords.filter { w -> !qLower.contains(w) }
         val unwantedRx = if (unwanted.isEmpty()) null else Regex(
             "(^|[^\\p{L}\\p{N}])(" + unwanted.joinToString("|") { Regex.escape(it) } + ")($|[^\\p{L}\\p{N}])"
         )
+        val wantsLong = listOf("mix", "set", "live", "concert", "podcast").any { qLower.contains(it) }
 
-        fun score(t: Track): Int {
+        class Scored(val t: Track, val score: Int, val remix: Boolean, val index: Int)
+
+        val kept = ArrayList<Scored>()
+        songs.forEachIndexed { i, t ->
             val title = t.title.lowercase()
             val artist = t.subtitle.substringBefore(" · ").lowercase()
-            val text = "$title $artist"
-            var sc = 0
-            sc += kws.count { text.contains(it) } * 10
-            sc += kws.count { title.contains(it) } * 4
-            if (kws.size > 1 && text.contains(kws.joinToString(" "))) sc += 15
+            val titleWords = tokens(title).map { norm(it) }
+            val allWords = titleWords + tokens(artist).map { norm(it) }
+            val matched = qWords.count { wordMatches(it, allWords) }
+            if (matched < need) return@forEachIndexed // not what was searched for
+            val inTitle = qWords.count { wordMatches(it, titleWords) }
+
+            var sc = matched * 10 + inTitle * 4
             if (title.contains("official") || title.contains("original")) sc += 6
-            if (unwantedRx?.containsMatchIn(title) == true) sc -= 30
-            if (unwanted.contains("dj") && (artist.startsWith("dj ") || artist.startsWith("dj."))) sc -= 20
+            val remix = unwantedRx?.containsMatchIn(title) == true ||
+                (unwanted.contains("dj") && (artist.startsWith("dj ") || artist.startsWith("dj.")))
+            if (remix) sc -= 30
             if (!wantsLong && t.durationSec > 600) sc -= 25
             sc += when {
                 t.subtitle.endsWith("Audius") -> 3
                 t.subtitle.endsWith("Jamendo") -> 2
                 else -> 0
             }
-            return sc
+            kept += Scored(t, sc, remix, i)
         }
-        // Score once each, then a stable sort: equal scores keep the mixed source order.
-        return songs.mapIndexed { i, t -> Triple(score(t), i, t) }
-            .sortedWith(compareByDescending<Triple<Int, Int, Track>> { it.first }.thenBy { it.second })
-            .map { it.third }
+        val ordered = kept.sortedWith(compareByDescending<Scored> { it.score }.thenBy { it.index })
+        return Ranked(ordered.map { it.t }, ordered.isNotEmpty() && ordered.all { it.remix })
     }
 
     /**
