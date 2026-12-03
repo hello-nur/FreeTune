@@ -27,4 +27,6 @@
     <string name="shuffle">Shuffle</string>
     <string name="repeat">Repeat</string>
     <string name="live">LIVE</string>
+    <string name="free_not_found">No free recordings or stations found for “%1$s”.\n\nPopular artists\' songs can\'t be streamed free legally, but Bangla FM stations play them live.\n\nTap here for Bangla radio.</string>
+    <string name="free_radio_instead">No free recordings for “%1$s”. Live stations instead:</string>
 </resources>

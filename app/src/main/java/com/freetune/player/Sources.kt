@@ -42,6 +42,20 @@ private fun parallel(tasks: List<() -> List<Track>>): List<List<Track>> {
     return results.map { it.orEmpty() }
 }
 
+/** Words that describe "what kind of thing" rather than the music itself; ignored in searches. */
+private val FILLER = setOf(
+    "song", "songs", "music", "musics", "gaan", "gan", "gaan", "mp3", "audio", "full", "album",
+    "new", "best", "top", "hit", "hits", "the", "of", "and", "a", "an", "all", "latest", "play",
+    "গান", "নতুন",
+)
+
+/** The meaningful words of a search; if only filler words were typed, keeps them. */
+internal fun keywords(q: String): List<String> {
+    val all = words(q)
+    val useful = all.filter { it !in FILLER }
+    return useful.ifEmpty { all }
+}
+
 /** Splits user text into clean lowercase words (works for Bangla script too). */
 internal fun words(q: String): List<String> =
     q.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }.take(5)
@@ -104,11 +118,11 @@ object RadioSource {
      */
     fun search(query: String): List<Track> {
         val phrase = query.trim()
-        val ws = words(phrase).filter { it.length >= 2 }
+        val ws = keywords(phrase).filter { it.length >= 2 }
         val tasks = mutableListOf<() -> List<Track>>(
             { byName(phrase) }, { byTagPart(phrase.lowercase()) }, { byCountryName(phrase) }
         )
-        if (ws.size > 1) ws.forEach { w -> tasks += { byName(w) }; tasks += { byTagPart(w) } }
+        if (ws.size > 1 || (ws.size == 1 && ws[0] != phrase.lowercase())) ws.forEach { w -> tasks += { byName(w) }; tasks += { byTagPart(w) } }
         val results = parallel(tasks)
 
         val score = HashMap<String, Int>()
@@ -178,10 +192,13 @@ object ArchiveSource {
 
     /** User search: every word must match the start of a word in the title, artist or genre. */
     fun search(text: String): List<Track> {
-        val ws = words(text)
+        val ws = keywords(text)
         if (ws.isEmpty()) return emptyList()
-        val lucene = ws.joinToString(" AND ") { w -> "(title:$w* OR creator:$w* OR subject:$w*)" }
-        return browse(lucene)
+        fun field(w: String) = "(title:$w* OR creator:$w* OR subject:$w*)"
+        val all = browse(ws.joinToString(" AND ") { field(it) })
+        if (all.isNotEmpty() || ws.size == 1) return all
+        // Nothing matched every word: accept items matching any of them.
+        return browse(ws.joinToString(" OR ") { field(it) })
     }
 
     /** Raw Archive query, e.g. `subject:jazz` or `collection:etree`. */

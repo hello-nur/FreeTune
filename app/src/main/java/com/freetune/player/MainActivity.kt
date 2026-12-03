@@ -59,6 +59,8 @@ class MainActivity : AppCompatActivity() {
     private var loadJob: Job? = null
     private var loadSeq = 0
     private var lastLoad: (() -> Unit)? = null
+    /** What tapping the empty/error message does (retry, or jump to radio). */
+    private var emptyAction: (() -> Unit)? = null
     private var localAll: List<Track> = emptyList()
 
     /** Results already fetched (key -> time, list), so going back to them is instant. */
@@ -162,7 +164,7 @@ class MainActivity : AppCompatActivity() {
         setupSearch()
         setupPlayerControls()
 
-        b.empty.setOnClickListener { if (adapter.items.isEmpty()) lastLoad?.invoke() }
+        b.empty.setOnClickListener { if (adapter.items.isEmpty()) emptyAction?.invoke() }
         b.header.setOnClickListener { if (albumParent != null) closeAlbum() }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -249,7 +251,18 @@ class MainActivity : AppCompatActivity() {
             }
             Tab.FREE -> {
                 checkChip(null)
-                load("free:q:${q.lowercase()}", "“$q”") { ArchiveSource.search(q) }
+                load(
+                    "free:q:${q.lowercase()}", "“$q”",
+                    noResults = getString(R.string.free_not_found, q),
+                    onEmptyTap = { openBanglaRadio() },
+                    headerFor = { list ->
+                        if (list.firstOrNull()?.kind == Kind.RADIO) getString(R.string.free_radio_instead, q)
+                        else "“$q”"
+                    },
+                ) {
+                    // Free recordings first; if there are none, live stations that match.
+                    ArchiveSource.search(q).ifEmpty { runCatching { RadioSource.search(q) }.getOrDefault(emptyList()) }
+                }
             }
             Tab.LOCAL -> filterLocal(q)
         }
@@ -345,15 +358,26 @@ class MainActivity : AppCompatActivity() {
         load("${tab.name}:pick:${pick.label}", pick.label) { pick.load() }
     }
 
-    private fun load(key: String, header: String, force: Boolean = false, block: () -> List<Track>) {
-        lastLoad = { load(key, header, force = true, block = block) }
+    private fun load(
+        key: String,
+        header: String,
+        force: Boolean = false,
+        noResults: String? = null,
+        onEmptyTap: (() -> Unit)? = null,
+        headerFor: ((List<Track>) -> String)? = null,
+        block: () -> List<Track>,
+    ) {
+        val retry = { load(key, header, true, noResults, onEmptyTap, headerFor, block) }
+        lastLoad = retry
+        emptyAction = onEmptyTap ?: retry
         loadJob?.cancel()
         val seq = ++loadSeq
+        val headerOf = { list: List<Track> -> headerFor?.invoke(list) ?: header }
 
         val hit = cache[key]
         if (!force && hit != null && System.currentTimeMillis() - hit.first < cacheTtlMs) {
             b.progress.visibility = View.GONE
-            showList(hit.second, header = header)
+            showList(hit.second, header = headerOf(hit.second))
             return
         }
 
@@ -363,12 +387,15 @@ class MainActivity : AppCompatActivity() {
             try {
                 val result = withContext(Dispatchers.IO) { block() }
                 if (result.isNotEmpty()) putCache(key, result)
-                if (seq == loadSeq) showList(result, header = header)
+                if (seq == loadSeq) showList(result, noResults, header = headerOf(result))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 // Only the newest request may show an error; older ones were replaced.
-                if (seq == loadSeq) showList(emptyList(), errorText(e))
+                if (seq == loadSeq) {
+                    emptyAction = retry
+                    showList(emptyList(), errorText(e))
+                }
             } finally {
                 if (seq == loadSeq) b.progress.visibility = View.GONE
             }
@@ -410,6 +437,7 @@ class MainActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED) {
             loadLocal()
         } else {
+            emptyAction = { askAudioPermission.launch(perm) }
             showList(emptyList(), getString(R.string.local_permission_needed))
             askAudioPermission.launch(perm)
         }
@@ -421,6 +449,12 @@ class MainActivity : AppCompatActivity() {
         load("local:all", getString(R.string.tab_local), force = true) {
             LocalSource.load(this).also { localAll = it }
         }
+    }
+
+    private fun openBanglaRadio() {
+        currentPick[Tab.RADIO] = radioPicks.first { it.label == "Bangla" }
+        tabState.remove(Tab.RADIO)
+        b.bottomNav.selectedItemId = R.id.nav_radio
     }
 
     // ---------- Albums ----------
@@ -471,7 +505,9 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.player_starting, Toast.LENGTH_SHORT).show()
             return
         }
-        val playable = tracks.filter { it.kind != Kind.ALBUM }
+        // Queue only items of the same kind as the one tapped (songs with songs, stations with stations).
+        val kind = tracks[startIndex].kind
+        val playable = tracks.filter { it.kind == kind }
         if (playable.isEmpty()) return
         val start = playable.indexOf(tracks[startIndex]).coerceAtLeast(0)
         val startPos = if (playable[start].kind == Kind.RADIO) C.TIME_UNSET else 0L
