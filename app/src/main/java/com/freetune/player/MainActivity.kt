@@ -106,17 +106,18 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val freePicks = listOf(
-        Pick("Popular") { ArchiveSource.browse("collection:(etree OR netlabels OR georgeblood)") },
+        Pick("Trending") { AudiusSource.trending() },
+        Pick("Bangla") { AudiusSource.search("bangla") },
+        Pick("Hindi") { AudiusSource.search("hindi") },
+        Pick("Lo-fi") { AudiusSource.trending("Lo-Fi") },
+        Pick("Pop") { AudiusSource.trending("Pop") },
+        Pick("Hip-hop") { AudiusSource.trending("Hip-Hop/Rap") },
+        Pick("Electronic") { AudiusSource.trending("Electronic") },
+        Pick("Rock") { AudiusSource.trending("Rock") },
+        Pick("R&B") { AudiusSource.trending("R&B/Soul") },
+        Pick("Acoustic") { AudiusSource.trending("Acoustic") },
         Pick("Live concerts") { ArchiveSource.browse("collection:etree") },
-        Pick("Netlabel") { ArchiveSource.browse("collection:netlabels") },
         Pick("Old 78s") { ArchiveSource.browse("collection:georgeblood") },
-        Pick("Electronic") { ArchiveSource.browse("subject:electronic") },
-        Pick("Rock") { ArchiveSource.browse("subject:rock") },
-        Pick("Jazz") { ArchiveSource.browse("subject:jazz") },
-        Pick("Blues") { ArchiveSource.browse("subject:blues") },
-        Pick("Classical") { ArchiveSource.browse("subject:classical") },
-        Pick("Ambient") { ArchiveSource.browse("subject:ambient") },
-        Pick("Bengali 78s") { ArchiveSource.browse("bengali OR bangla") },
     )
 
     private val askAudioPermission =
@@ -254,17 +255,21 @@ class MainActivity : AppCompatActivity() {
                 load(
                     "free:q:${q.lowercase()}", "“$q”",
                     noResults = getString(R.string.free_not_found, q),
-                    onEmptyTap = { openBanglaRadio() },
-                    headerFor = { list ->
-                        if (list.firstOrNull()?.kind == Kind.RADIO) getString(R.string.free_radio_instead, q)
-                        else if (list.any { it.kind == Kind.RADIO }) getString(R.string.free_plus_radio, q)
-                        else "“$q”"
-                    },
                 ) {
-                    // Free recordings first; if there are only a few, add live stations that match.
-                    val free = ArchiveSource.search(q)
-                    if (free.size >= 8) free
-                    else free + runCatching { RadioSource.search(q) }.getOrDefault(emptyList())
+                    // Songs from Audius first, then free albums/concerts from the Internet Archive.
+                    val results = java.util.concurrent.Executors.newFixedThreadPool(2).let { ex ->
+                        try {
+                            val songs = ex.submit(java.util.concurrent.Callable { AudiusSource.search(q) })
+                            val albums = ex.submit(java.util.concurrent.Callable { ArchiveSource.search(q) })
+                            val s1 = runCatching { songs.get() }
+                            val s2 = runCatching { albums.get() }
+                            if (s1.isFailure && s2.isFailure) throw (s1.exceptionOrNull() as? Exception ?: Exception("Search failed"))
+                            s1.getOrDefault(emptyList()) + s2.getOrDefault(emptyList()).take(15)
+                        } finally {
+                            ex.shutdown()
+                        }
+                    }
+                    results
                 }
             }
             Tab.LOCAL -> filterLocal(q)
@@ -452,12 +457,6 @@ class MainActivity : AppCompatActivity() {
         load("local:all", getString(R.string.tab_local), force = true) {
             LocalSource.load(this).also { localAll = it }
         }
-    }
-
-    private fun openBanglaRadio() {
-        currentPick[Tab.RADIO] = radioPicks.first { it.label == "Bangla" }
-        tabState.remove(Tab.RADIO)
-        b.bottomNav.selectedItemId = R.id.nav_radio
     }
 
     // ---------- Albums ----------

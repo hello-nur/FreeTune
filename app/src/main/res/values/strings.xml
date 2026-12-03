@@ -2,11 +2,11 @@
 <resources>
     <string name="app_name">FreeTune</string>
     <string name="tab_radio">Radio</string>
-    <string name="tab_free">Free Music</string>
+    <string name="tab_free">Songs</string>
     <string name="tab_local">My Music</string>
     <string name="search">Search</string>
     <string name="search_radio">Search stations, genres, countries…</string>
-    <string name="search_free">Search free songs, artists, albums…</string>
+    <string name="search_free">Search any song or artist…</string>
     <string name="search_local">Search songs on this phone…</string>
     <string name="badge_live">LIVE</string>
     <string name="badge_album">ALBUM</string>
@@ -27,7 +27,7 @@
     <string name="shuffle">Shuffle</string>
     <string name="repeat">Repeat</string>
     <string name="live">LIVE</string>
-    <string name="free_not_found">No free recordings or stations found for “%1$s”.\n\nPopular artists\' songs can\'t be streamed free legally, but Bangla FM stations play them live.\n\nTap here for Bangla radio.</string>
+    <string name="free_not_found">Nothing found for “%1$s”. Try the song name, the artist name, or fewer words.</string>
     <string name="free_radio_instead">No free recordings for “%1$s”. Live stations instead:</string>
     <string name="free_plus_radio">“%1$s”: free recordings, then live stations</string>
 </resources>

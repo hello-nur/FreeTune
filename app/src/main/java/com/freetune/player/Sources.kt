@@ -277,6 +277,66 @@ object ArchiveSource {
     }
 }
 
+/**
+ * Audius: a free, open music platform with an official free API. Full songs, streamed
+ * on demand, no key needed. Most content is uploaded by artists; uploads are moderated by
+ * Audius (rights holders can have them removed).
+ */
+object AudiusSource {
+    private const val API = "https://api.audius.co/v1"
+    private const val APP = "app_name=FreeTune"
+
+    fun search(query: String): List<Track> {
+        val first = parse(Http.get("$API/tracks/search?query=${enc(query)}&$APP&limit=50"))
+        if (first.isNotEmpty()) return first
+        // Retry with only the meaningful words ("bangla song" -> "bangla").
+        val kw = keywords(query).joinToString(" ")
+        return if (kw.isNotBlank() && kw != query.trim().lowercase())
+            parse(Http.get("$API/tracks/search?query=${enc(kw)}&$APP&limit=50")) else first
+    }
+
+    fun trending(genre: String? = null): List<Track> {
+        val g = genre?.let { "&genre=${enc(it)}" }.orEmpty()
+        return parse(Http.get("$API/tracks/trending?$APP&limit=60$g"))
+    }
+
+    private fun parse(body: String): List<Track> {
+        val data = JSONObject(body).optJSONArray("data") ?: return emptyList()
+        val out = LinkedHashMap<String, Track>()
+        for (i in 0 until data.length()) {
+            val t = data.optJSONObject(i) ?: continue
+            // Skip tracks that are deleted, not streamable, or locked behind a purchase/follow.
+            if (t.optBoolean("is_delete", false)) continue
+            if (!t.optBoolean("is_streamable", true)) continue
+            if (!t.isNull("stream_conditions") && t.has("stream_conditions")) continue
+            val duration = t.optInt("duration", 0)
+            if (duration in 1..59) continue // short clips, not songs
+            val id = t.optString("id")
+            val title = t.optString("title").trim()
+            if (id.isBlank() || title.isBlank()) continue
+            val artist = t.optJSONObject("user")?.optString("name").orEmpty().trim()
+            val key = (title + "|" + artist).lowercase()
+            if (key in out) continue
+            val artObj = t.optJSONObject("artwork")
+            val art = artObj?.optString("480x480")?.takeIf { it.startsWith("http") }
+                ?: artObj?.optString("150x150")?.takeIf { it.startsWith("http") }
+            val mins = duration / 60
+            val secs = duration % 60
+            out[key] = Track(
+                id = "audius:$id",
+                title = title,
+                subtitle = listOf(artist, if (duration > 0) "%d:%02d".format(mins, secs) else "")
+                    .filter { it.isNotBlank() }.joinToString(" · "),
+                uri = "$API/tracks/$id/stream?$APP",
+                art = art,
+                kind = Kind.SONG,
+                rank = t.optInt("play_count", 0),
+            )
+        }
+        return out.values.toList()
+    }
+}
+
 /** Music files already stored on the phone. */
 object LocalSource {
     fun load(context: Context): List<Track> {
