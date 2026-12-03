@@ -376,12 +376,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Words that mark remixes, DJ edits and re-uploads rather than the original song. */
-    private val remixWords = listOf(
-        "remix", "rmx", "dj", "mix", "mixtape", "mashup", "edit", "bootleg", "slowed", "reverb",
-        "sped up", "speed up", "nightcore", "8d", "bass boost", "bass boosted", "jhankar", "jhankar beats",
-        "cover", "karaoke", "ringtone", "status", "lofi", "lo-fi", "trap", "flip",
-    )
 
     /** Result of filtering and ordering search results. */
     private class Ranked(val songs: List<Track>, val onlyRemixes: Boolean)
