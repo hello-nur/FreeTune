@@ -1,0 +1,37 @@
+name: Diag
+on:
+  push:
+    branches: [ diag ]
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          K: ${{ secrets.JAMENDO_CLIENT_ID }}
+        run: |
+          cat > t.py <<'PY'
+          import json, urllib.request, urllib.parse, os
+          K=os.environ["K"]
+          def get(u):
+              r=urllib.request.Request(u, headers={"User-Agent":"FreeTune/1.0 (Android; https://github.com/hello-nur/FreeTune)"})
+              with urllib.request.urlopen(r, timeout=25) as f: return json.loads(f.read())
+          for q in ["kabhi alvida nah kehna","kabhi alvida naa kehna","kabhi alvida","tum hi ho"]:
+              e=urllib.parse.quote(q); print("=====",q)
+              try:
+                  d=get(f"https://api.audius.co/v1/tracks/search?query={e}&app_name=FreeTune&limit=50")["data"]
+                  print(" AUDIUS",len(d)); [print("   A|",t["title"][:60],"|",t["user"]["name"][:20],"|",t.get("duration"),"| plays",t.get("play_count")) for t in d[:12]]
+              except Exception as x: print(" AUDIUS ERR",x)
+              try:
+                  d=get(f"https://api-v2.hearthis.at/search?t={e}&type=tracks&page=1&count=30")
+                  print(" HEARTHIS",len(d)); [print("   H|",t["title"][:60],"|",t["user"]["username"][:20],"|",t.get("duration")) for t in d[:8]]
+              except Exception as x: print(" HEARTHIS ERR",x)
+              try:
+                  d=get(f"https://api.jamendo.com/v3.0/tracks/?client_id={K}&format=json&limit=30&audioformat=mp32&search={e}")["results"]
+                  print(" JAMENDO",len(d)); [print("   J|",t["name"][:60],"|",t["artist_name"][:20]) for t in d[:6]]
+              except Exception as x: print(" JAMENDO ERR",x)
+              try:
+                  d=get("https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=15&gsrsearch="+urllib.parse.quote(q+" filetype:audio")+"&prop=info")
+                  p=list(d.get("query",{}).get("pages",{}).values()); print(" COMMONS",len(p)); [print("   C|",x["title"][:60]) for x in p[:6]]
+              except Exception as x: print(" COMMONS ERR",x)
+          PY
+          python3 t.py
