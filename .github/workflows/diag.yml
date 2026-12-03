@@ -1,0 +1,24 @@
+name: Diag
+on:
+  push:
+    branches: [ diag ]
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for q in "bangla" "bangla song" "shironamhin" "arijit" "lofi" "english song" "rock"; do
+            Q=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "$q")
+            curl -s -o a.json -w "AUDIUS HTTP %{http_code} %{time_total}s " "https://api.audius.co/v1/tracks/search?query=$Q&app_name=FreeTune&limit=50"
+            python3 -c "
+          import json;d=json.load(open('a.json')).get('data',[])
+          ok=[t for t in d if t.get('is_streamable',True) and not t.get('stream_conditions')]
+          print('[$q]',len(d),'streamable',len(ok),[ (t['title'][:28],t['user']['name'][:14],t.get('duration')) for t in ok[:4]])" || head -c 300 a.json
+            curl -s -o j.json -w "JAMENDO HTTP %{http_code} %{time_total}s " "https://api.jamendo.com/v3.0/tracks/?client_id=709fa152&format=json&limit=50&search=$Q&audioformat=mp32&order=popularity_total"
+            python3 -c "
+          import json;d=json.load(open('j.json'));r=d.get('results',[]);print('[$q]',d['headers'].get('results_count'),[(t['name'][:28],t['artist_name'][:14]) for t in r[:4]], (r[0]['audio'][:60] if r else ''))" || head -c 300 j.json
+          done
+          ID=$(python3 -c "import json;print(json.load(open('a.json'))['data'][0]['id'])")
+          echo "== audius stream check id=$ID"
+          curl -s -o /dev/null -L -r 0-1023 -w "stream HTTP %{http_code} type %{content_type} final %{url_effective}\n" "https://api.audius.co/v1/tracks/$ID/stream?app_name=FreeTune"
+          python3 -c "import json;t=json.load(open('a.json'))['data'][0];print(sorted(t.keys()));print(t.get('artwork'))"
