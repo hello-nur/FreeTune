@@ -317,7 +317,7 @@ class MainActivity : AppCompatActivity() {
         val deadline = System.currentTimeMillis() + 10_000
 
         fun merged(): List<Track> =
-            mergeResults(results[0].orEmpty(), results[1].orEmpty(), results[2].orEmpty(), results[3].orEmpty()) +
+            rankSongs(q, mergeResults(results[0].orEmpty(), results[1].orEmpty(), results[2].orEmpty(), results[3].orEmpty())) +
                 results[4].orEmpty().take(15)
 
         loadJob = lifecycleScope.launch {
@@ -368,6 +368,54 @@ class MainActivity : AppCompatActivity() {
                 b.header.text = header
             }
         }
+    }
+
+    /** Words that mark remixes, DJ edits and re-uploads rather than the original song. */
+    private val remixWords = listOf(
+        "remix", "rmx", "dj", "mix", "mixtape", "mashup", "edit", "bootleg", "slowed", "reverb",
+        "sped up", "speed up", "nightcore", "8d", "bass boost", "bass boosted", "jhankar", "jhankar beats",
+        "cover", "karaoke", "ringtone", "status", "lofi", "lo-fi", "trap", "flip",
+    )
+
+    /**
+     * Orders search results so the original song comes first: titles that match the search
+     * words rank higher, while remixes, DJ edits and long mixes go to the bottom (unless the
+     * search itself asks for them, e.g. "bangla dj remix").
+     */
+    private fun rankSongs(query: String, songs: List<Track>): List<Track> {
+        val qLower = query.lowercase()
+        val kws = keywords(query)
+        val unwanted = remixWords.filter { w -> !qLower.contains(w) }
+        val wantsLong = listOf("mix", "set", "live", "concert", "podcast").any { qLower.contains(it) }
+
+        // One pattern for all unwanted words, matched as whole words.
+        val unwantedRx = if (unwanted.isEmpty()) null else Regex(
+            "(^|[^\\p{L}\\p{N}])(" + unwanted.joinToString("|") { Regex.escape(it) } + ")($|[^\\p{L}\\p{N}])"
+        )
+
+        fun score(t: Track): Int {
+            val title = t.title.lowercase()
+            val artist = t.subtitle.substringBefore(" · ").lowercase()
+            val text = "$title $artist"
+            var sc = 0
+            sc += kws.count { text.contains(it) } * 10
+            sc += kws.count { title.contains(it) } * 4
+            if (kws.size > 1 && text.contains(kws.joinToString(" "))) sc += 15
+            if (title.contains("official") || title.contains("original")) sc += 6
+            if (unwantedRx?.containsMatchIn(title) == true) sc -= 30
+            if (unwanted.contains("dj") && (artist.startsWith("dj ") || artist.startsWith("dj."))) sc -= 20
+            if (!wantsLong && t.durationSec > 600) sc -= 25
+            sc += when {
+                t.subtitle.endsWith("Audius") -> 3
+                t.subtitle.endsWith("Jamendo") -> 2
+                else -> 0
+            }
+            return sc
+        }
+        // Score once each, then a stable sort: equal scores keep the mixed source order.
+        return songs.mapIndexed { i, t -> Triple(score(t), i, t) }
+            .sortedWith(compareByDescending<Triple<Int, Int, Track>> { it.first }.thenBy { it.second })
+            .map { it.third }
     }
 
     /**

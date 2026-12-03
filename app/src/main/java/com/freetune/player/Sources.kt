@@ -26,6 +26,8 @@ data class Track(
     val kind: Kind = Kind.SONG,
     /** Popularity, used to order merged search results. */
     val rank: Int = 0,
+    /** Length in seconds (0 = unknown), used to tell songs from long DJ mixes. */
+    val durationSec: Int = 0,
 )
 
 /** Threads for searching several music sources at once. */
@@ -341,6 +343,7 @@ object AudiusSource {
                 art = art,
                 kind = Kind.SONG,
                 rank = t.optInt("play_count", 0),
+                durationSec = duration,
             )
         }
         return out.values.toList()
@@ -388,6 +391,7 @@ object HearthisSource {
                 art = t.optString("artwork_url").takeIf { it.startsWith("http") },
                 kind = Kind.SONG,
                 rank = t.optInt("playback_count", 0),
+                durationSec = duration,
             )
         }
         return out
@@ -478,6 +482,7 @@ object JamendoSource {
                 uri = audio,
                 art = (t.optString("image").ifBlank { t.optString("album_image") }).takeIf { it.startsWith("http") },
                 kind = Kind.SONG,
+                durationSec = duration,
             )
         }
         return out
