@@ -257,11 +257,14 @@ class MainActivity : AppCompatActivity() {
                     onEmptyTap = { openBanglaRadio() },
                     headerFor = { list ->
                         if (list.firstOrNull()?.kind == Kind.RADIO) getString(R.string.free_radio_instead, q)
+                        else if (list.any { it.kind == Kind.RADIO }) getString(R.string.free_plus_radio, q)
                         else "“$q”"
                     },
                 ) {
-                    // Free recordings first; if there are none, live stations that match.
-                    ArchiveSource.search(q).ifEmpty { runCatching { RadioSource.search(q) }.getOrDefault(emptyList()) }
+                    // Free recordings first; if there are only a few, add live stations that match.
+                    val free = ArchiveSource.search(q)
+                    if (free.size >= 8) free
+                    else free + runCatching { RadioSource.search(q) }.getOrDefault(emptyList())
                 }
             }
             Tab.LOCAL -> filterLocal(q)
