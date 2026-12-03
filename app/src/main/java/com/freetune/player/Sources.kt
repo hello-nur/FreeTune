@@ -28,6 +28,9 @@ data class Track(
     val rank: Int = 0,
 )
 
+/** Threads for searching several music sources at once. */
+internal val searchPool: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newCachedThreadPool()
+
 /** Runs blocking tasks at the same time. Failed tasks give empty lists; throws only if all fail. */
 private val pool: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newCachedThreadPool()
 

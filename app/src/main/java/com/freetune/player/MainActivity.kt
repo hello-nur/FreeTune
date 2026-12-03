@@ -269,25 +269,104 @@ class MainActivity : AppCompatActivity() {
             }
             Tab.FREE -> {
                 checkChip(null)
-                load(
-                    "free:q:${q.lowercase()}", "“$q”",
-                    noResults = getString(R.string.free_not_found, q),
-                ) {
-                    // All free sources at once: Audius, hearthis.at, Wikimedia Commons, Internet Archive.
-                    val r = parallel(
-                        listOf(
-                            { AudiusSource.search(q) },
-                            { HearthisSource.search(q) },
-                            { CommonsSource.search(q, 15) },
-                            { JamendoSource.search(q) },
-                            { ArchiveSource.search(q) },
-                        )
-                    )
-                    mergeResults(r[0], r[1], r[2], r[3]) + r[4].take(15)
-                }
+                searchSongs(q)
             }
             Tab.LIBRARY -> filterLibrary(q)
             Tab.LOCAL -> filterLocal(q)
+        }
+    }
+
+    /**
+     * Searches all free song sources at once and shows results as each one answers,
+     * so one slow source never holds up the rest. Each source gets at most 10 seconds.
+     */
+    private fun searchSongs(q: String) {
+        val key = "free:q:${q.lowercase()}"
+        val header = "“$q”"
+        val retry = { cache.remove(key); searchSongs(q) }
+        lastLoad = retry
+        emptyAction = retry
+        loadJob?.cancel()
+        val seq = ++loadSeq
+
+        val hit = cache[key]
+        if (hit != null && System.currentTimeMillis() - hit.first < cacheTtlMs) {
+            b.progress.visibility = View.GONE
+            showList(hit.second, header = header)
+            return
+        }
+
+        adapter.items = emptyList()
+        b.empty.visibility = View.GONE
+        b.progress.visibility = View.VISIBLE
+        b.header.text = getString(R.string.searching, q)
+        b.header.visibility = View.VISIBLE
+
+        // Order matters for mixing: Audius, hearthis, Wikimedia, Jamendo, then Archive albums.
+        val sources: List<() -> List<Track>> = listOf(
+            { AudiusSource.search(q) },
+            { HearthisSource.search(q) },
+            { CommonsSource.search(q, 15) },
+            { JamendoSource.search(q) },
+            { ArchiveSource.search(q) },
+        )
+        val futures = sources.map { src -> searchPool.submit(java.util.concurrent.Callable { src() }) }
+        val results = arrayOfNulls<List<Track>>(sources.size)
+        var failures = 0
+        var lastError: Exception? = null
+        val deadline = System.currentTimeMillis() + 10_000
+
+        fun merged(): List<Track> =
+            mergeResults(results[0].orEmpty(), results[1].orEmpty(), results[2].orEmpty(), results[3].orEmpty()) +
+                results[4].orEmpty().take(15)
+
+        loadJob = lifecycleScope.launch {
+            var shownAny = false
+            futures.mapIndexed { i, f ->
+                launch {
+                    // Wait for this source (off the main thread), up to the shared deadline.
+                    val (r, err) = withContext(Dispatchers.IO) {
+                        try {
+                            f.get((deadline - System.currentTimeMillis()).coerceAtLeast(1),
+                                java.util.concurrent.TimeUnit.MILLISECONDS) to null
+                        } catch (e: java.util.concurrent.TimeoutException) {
+                            f.cancel(true)
+                            null to java.net.SocketTimeoutException()
+                        } catch (e: java.util.concurrent.ExecutionException) {
+                            null to ((e.cause as? Exception) ?: e)
+                        }
+                    }
+                    if (err != null) {
+                        failures++
+                        lastError = err
+                    }
+                    results[i] = r.orEmpty()
+                    if (seq != loadSeq) return@launch
+                    val m = merged()
+                    if (m.isNotEmpty()) {
+                        b.progress.visibility = View.GONE
+                        b.empty.visibility = View.GONE
+                        adapter.items = m
+                        if (!shownAny) {
+                            b.list.scrollToPosition(0)
+                            shownAny = true
+                        }
+                    }
+                }
+            }.forEach { it.join() }
+
+            if (seq != loadSeq) return@launch
+            b.progress.visibility = View.GONE
+            val m = merged()
+            if (m.isEmpty()) {
+                val err = lastError
+                if (failures == sources.size && err != null) showList(emptyList(), errorText(err))
+                else showList(emptyList(), getString(R.string.free_not_found, q))
+            } else {
+                putCache(key, m)
+                tabState[tab] = header to m
+                b.header.text = header
+            }
         }
     }
 

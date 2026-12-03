@@ -39,4 +39,5 @@
     <string name="favourites">Favourites</string>
     <string name="playlist_empty">No songs here yet.\n\nTap ♡ on any song to add it to Favourites, or ⋮ → Add to playlist.</string>
     <string name="library_empty_search">Nothing in your library matches that.</string>
+    <string name="searching">“%1$s” · searching more…</string>
 </resources>
