@@ -20,27 +20,51 @@ data class Track(
     val uri: String,
     val art: String? = null,
     val kind: Kind = Kind.SONG,
+    /** Popularity, used to order merged search results. */
+    val rank: Int = 0,
 )
+
+/** Runs blocking tasks at the same time. Failed tasks give empty lists; throws only if all fail. */
+private val pool: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newCachedThreadPool()
+
+private fun parallel(tasks: List<() -> List<Track>>): List<List<Track>> {
+    val futures = tasks.map { t -> pool.submit(java.util.concurrent.Callable { t() }) }
+    var firstError: Exception? = null
+    val results = futures.map { f ->
+        try {
+            f.get()
+        } catch (e: java.util.concurrent.ExecutionException) {
+            if (firstError == null) firstError = (e.cause as? Exception) ?: e
+            null
+        }
+    }
+    if (results.all { it == null }) throw firstError ?: IOException("Search failed")
+    return results.map { it.orEmpty() }
+}
+
+/** Splits user text into clean lowercase words (works for Bangla script too). */
+internal fun words(q: String): List<String> =
+    q.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }.take(5)
 
 private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
 private object Http {
     /** GET with one automatic retry, for slow or flaky mobile connections. */
-    fun get(url: String): String {
+    fun get(url: String, connectMs: Int = 10_000): String {
         return try {
-            getOnce(url)
+            getOnce(url, connectMs)
         } catch (e: IOException) {
-            Thread.sleep(800)
-            getOnce(url)
+            Thread.sleep(500)
+            getOnce(url, connectMs)
         }
     }
 
-    private fun getOnce(url: String): String {
+    private fun getOnce(url: String, connectMs: Int): String {
         val c = URL(url).openConnection() as HttpURLConnection
         c.setRequestProperty("User-Agent", "FreeTune/1.0 (Android)")
         c.setRequestProperty("Accept", "application/json")
-        c.connectTimeout = 15_000
-        c.readTimeout = 30_000
+        c.connectTimeout = connectMs
+        c.readTimeout = 25_000
         c.instanceFollowRedirects = true
         try {
             val code = c.responseCode
@@ -63,22 +87,53 @@ object RadioSource {
         "https://at1.api.radio-browser.info",
         "https://de2.api.radio-browser.info",
     )
-    private const val COMMON = "hidebroken=true&order=clickcount&reverse=true&limit=100"
+    /** The server that answered last time is tried first. */
+    @Volatile private var preferred = 0
+    private const val COMMON = "hidebroken=true&order=clickcount&reverse=true"
 
-    fun top() = fetch("/json/stations/search?$COMMON")
-    fun byTag(tag: String) = fetch("/json/stations/search?tag=${enc(tag)}&$COMMON")
-    fun byCountry(code: String) = fetch("/json/stations/search?countrycode=${enc(code)}&$COMMON")
+    fun top() = fetch("/json/stations/search?$COMMON&limit=100")
+    fun byTag(tag: String) = fetch("/json/stations/search?tag=${enc(tag)}&$COMMON&limit=100")
+    fun byCountry(code: String) = fetch("/json/stations/search?countrycode=${enc(code)}&$COMMON&limit=100")
+    private fun byName(q: String) = fetch("/json/stations/search?name=${enc(q)}&$COMMON&limit=60")
+    private fun byTagPart(q: String) = fetch("/json/stations/search?tag=${enc(q)}&$COMMON&limit=60")
+    private fun byCountryName(q: String) = fetch("/json/stations/search?country=${enc(q)}&$COMMON&limit=60")
 
+    /**
+     * Finds stations whose name, genre tags or country contain the text. Each word is also
+     * searched on its own, and stations matching more of the words come first.
+     */
     fun search(query: String): List<Track> {
-        val byName = fetch("/json/stations/search?name=${enc(query)}&$COMMON")
-        return byName.ifEmpty { byTag(query.lowercase()) }
+        val phrase = query.trim()
+        val ws = words(phrase).filter { it.length >= 2 }
+        val tasks = mutableListOf<() -> List<Track>>(
+            { byName(phrase) }, { byTagPart(phrase.lowercase()) }, { byCountryName(phrase) }
+        )
+        if (ws.size > 1) ws.forEach { w -> tasks += { byName(w) }; tasks += { byTagPart(w) } }
+        val results = parallel(tasks)
+
+        val score = HashMap<String, Int>()
+        val byId = LinkedHashMap<String, Track>()
+        results.forEachIndexed { i, list ->
+            val points = if (i < 3) 100 else 1
+            list.forEach { t ->
+                byId.putIfAbsent(t.id, t)
+                score[t.id] = (score[t.id] ?: 0) + points
+            }
+        }
+        return byId.values
+            .sortedWith(compareByDescending<Track> { score[it.id] ?: 0 }.thenByDescending { it.rank })
+            .take(100)
     }
 
     private fun fetch(path: String): List<Track> {
         var lastError: Exception? = null
-        for (server in servers) {
+        val start = preferred
+        for (k in servers.indices) {
+            val i = (start + k) % servers.size
             try {
-                return parse(JSONArray(Http.get(server + path)))
+                val list = parse(JSONArray(Http.get(servers[i] + path, connectMs = 6_000)))
+                preferred = i
+                return list
             } catch (e: Exception) {
                 lastError = e
             }
@@ -105,6 +160,7 @@ object RadioSource {
                 uri = url,
                 art = o.optString("favicon").takeIf { it.startsWith("http") },
                 kind = Kind.RADIO,
+                rank = o.optInt("clickcount", 0),
             )
         }
         return out.values.toList()
@@ -120,13 +176,21 @@ object RadioSource {
 object ArchiveSource {
     private const val MUSIC_COLLECTIONS = "collection:(etree OR netlabels OR georgeblood OR 78rpm)"
 
-    /** [lucene] is either the user's search text or a field query like `subject:jazz`. */
-    fun search(lucene: String): List<Track> {
+    /** User search: every word must match the start of a word in the title, artist or genre. */
+    fun search(text: String): List<Track> {
+        val ws = words(text)
+        if (ws.isEmpty()) return emptyList()
+        val lucene = ws.joinToString(" AND ") { w -> "(title:$w* OR creator:$w* OR subject:$w*)" }
+        return browse(lucene)
+    }
+
+    /** Raw Archive query, e.g. `subject:jazz` or `collection:etree`. */
+    fun browse(lucene: String): List<Track> {
         // Live Music Archive concerts use mediatype "etree", everything else "audio".
         val q = "($lucene) AND mediatype:(audio OR etree) AND $MUSIC_COLLECTIONS"
         val url = "https://archive.org/advancedsearch.php?q=${enc(q)}" +
             "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator" +
-            "&sort%5B%5D=${enc("downloads desc")}&rows=80&page=1&output=json"
+            "&sort%5B%5D=${enc("downloads desc")}&rows=60&page=1&output=json"
         val docs = JSONObject(Http.get(url)).getJSONObject("response").getJSONArray("docs")
         val out = ArrayList<Track>()
         for (i in 0 until docs.length()) {

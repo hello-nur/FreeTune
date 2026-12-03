@@ -22,4 +22,9 @@
     <string name="cant_play">Can\'t play this one, skipping…</string>
     <string name="player_starting">Player is starting, tap again</string>
     <string name="local_permission_needed">Allow access to music on your phone to see your songs here.</string>
+    <string name="close">Close</string>
+    <string name="now_playing">Now playing</string>
+    <string name="shuffle">Shuffle</string>
+    <string name="repeat">Repeat</string>
+    <string name="live">LIVE</string>
 </resources>

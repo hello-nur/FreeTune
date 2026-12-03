@@ -3,17 +3,24 @@ package com.freetune.player
 import android.Manifest
 import android.content.ComponentName
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.widget.ImageViewCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -42,6 +49,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var b: ActivityMainBinding
     private val adapter = TrackAdapter { pos -> onItemClicked(pos) }
+    private val ui = Handler(Looper.getMainLooper())
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private val controller: MediaController?
@@ -53,8 +61,30 @@ class MainActivity : AppCompatActivity() {
     private var lastLoad: (() -> Unit)? = null
     private var localAll: List<Track> = emptyList()
 
-    /** When an Archive album is open, the search results to return to on Back. */
+    /** Results already fetched (key -> time, list), so going back to them is instant. */
+    private val cache = LinkedHashMap<String, Pair<Long, List<Track>>>()
+    private val cacheTtlMs = 15 * 60_000L
+
+    /** What each tab last showed, restored when you switch back to it. */
+    private val tabState = HashMap<Tab, Pair<String, List<Track>>>()
+    private val currentPick = HashMap<Tab, Pick>()
+    private val chipViews = ArrayList<Pair<Pick, Chip>>()
+
+    /** When an Archive album is open, the list to return to on Back. */
     private var albumParent: Pair<String, List<Track>>? = null
+
+    private var suppressWatcher = false
+    private val typingSearch = Runnable { runSearch(fromTyping = true) }
+
+    private var miniArtShown: Uri? = null
+    private var npArtShown: Uri? = null
+    private var userSeeking = false
+    private val ticker = object : Runnable {
+        override fun run() {
+            updateProgress()
+            ui.postDelayed(this, 500)
+        }
+    }
 
     private val radioPicks = listOf(
         Pick("Top") { RadioSource.top() },
@@ -74,17 +104,17 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val freePicks = listOf(
-        Pick("Popular") { ArchiveSource.search("collection:(etree OR netlabels OR georgeblood)") },
-        Pick("Live concerts") { ArchiveSource.search("collection:etree") },
-        Pick("Netlabel") { ArchiveSource.search("collection:netlabels") },
-        Pick("Old 78s") { ArchiveSource.search("collection:georgeblood") },
-        Pick("Electronic") { ArchiveSource.search("subject:electronic") },
-        Pick("Rock") { ArchiveSource.search("subject:rock") },
-        Pick("Jazz") { ArchiveSource.search("subject:jazz") },
-        Pick("Blues") { ArchiveSource.search("subject:blues") },
-        Pick("Classical") { ArchiveSource.search("subject:classical") },
-        Pick("Ambient") { ArchiveSource.search("subject:ambient") },
-        Pick("Bengali 78s") { ArchiveSource.search("bengali OR bangla") },
+        Pick("Popular") { ArchiveSource.browse("collection:(etree OR netlabels OR georgeblood)") },
+        Pick("Live concerts") { ArchiveSource.browse("collection:etree") },
+        Pick("Netlabel") { ArchiveSource.browse("collection:netlabels") },
+        Pick("Old 78s") { ArchiveSource.browse("collection:georgeblood") },
+        Pick("Electronic") { ArchiveSource.browse("subject:electronic") },
+        Pick("Rock") { ArchiveSource.browse("subject:rock") },
+        Pick("Jazz") { ArchiveSource.browse("subject:jazz") },
+        Pick("Blues") { ArchiveSource.browse("subject:blues") },
+        Pick("Classical") { ArchiveSource.browse("subject:classical") },
+        Pick("Ambient") { ArchiveSource.browse("subject:ambient") },
+        Pick("Bengali 78s") { ArchiveSource.browse("bengali OR bangla") },
     )
 
     private val askAudioPermission =
@@ -96,7 +126,7 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     private val playerListener = object : Player.Listener {
-        override fun onEvents(player: Player, events: Player.Events) = updateMiniPlayer()
+        override fun onEvents(player: Player, events: Player.Events) = updatePlayerViews()
 
         override fun onPlayerError(error: PlaybackException) {
             val c = controller ?: return
@@ -115,6 +145,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(b.root)
 
         b.list.layoutManager = LinearLayoutManager(this)
+        b.list.setHasFixedSize(true)
+        b.list.itemAnimator = null
         b.list.adapter = adapter
 
         b.bottomNav.setOnItemSelectedListener { item ->
@@ -125,27 +157,21 @@ class MainActivity : AppCompatActivity() {
             }
             true
         }
+        b.bottomNav.setOnItemReselectedListener { b.list.smoothScrollToPosition(0) }
 
-        b.searchInput.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEARCH) { runSearch(); true } else false
-        }
-        b.searchButton.setOnClickListener { runSearch() }
+        setupSearch()
+        setupPlayerControls()
 
         b.empty.setOnClickListener { if (adapter.items.isEmpty()) lastLoad?.invoke() }
-        b.header.setOnClickListener { if (albumParent != null) onBackPressedDispatcher.onBackPressed() }
-        b.miniPlay.setOnClickListener { togglePlay() }
-        b.miniNext.setOnClickListener { controller?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() } }
-        b.miniPrev.setOnClickListener { controller?.seekToPrevious() }
+        b.header.setOnClickListener { if (albumParent != null) closeAlbum() }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                val parent = albumParent
-                if (parent != null) {
-                    albumParent = null
-                    showList(parent.second, header = parent.first)
-                } else {
+                when {
+                    b.np.root.visibility == View.VISIBLE -> hideNowPlaying()
+                    albumParent != null -> closeAlbum()
                     // Go to background instead of closing, so music keeps playing.
-                    moveTaskToBack(true)
+                    else -> moveTaskToBack(true)
                 }
             }
         })
@@ -167,15 +193,79 @@ class MainActivity : AppCompatActivity() {
         controllerFuture = future
         future.addListener({
             controller?.addListener(playerListener)
-            updateMiniPlayer()
+            updatePlayerViews()
+            if (b.np.root.visibility == View.VISIBLE) startTicker()
         }, ContextCompat.getMainExecutor(this))
     }
 
     override fun onStop() {
+        stopTicker()
         controller?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         super.onStop()
+    }
+
+    // ---------- Search ----------
+
+    private fun setupSearch() {
+        b.searchInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                ui.removeCallbacks(typingSearch)
+                runSearch(fromTyping = false)
+                true
+            } else false
+        }
+        b.searchButton.setOnClickListener {
+            ui.removeCallbacks(typingSearch)
+            runSearch(fromTyping = false)
+        }
+        // Search as you type: wait until typing pauses, then search.
+        b.searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (suppressWatcher) return
+                ui.removeCallbacks(typingSearch)
+                val q = s?.toString()?.trim().orEmpty()
+                when {
+                    tab == Tab.LOCAL -> filterLocal(q)
+                    q.isEmpty() -> currentPick[tab]?.let { runPick(it) }
+                    q.length >= 2 -> ui.postDelayed(typingSearch, 650)
+                }
+            }
+        })
+    }
+
+    private fun runSearch(fromTyping: Boolean) {
+        val q = b.searchInput.text?.toString()?.trim().orEmpty()
+        if (!fromTyping) hideKeyboard()
+        if (q.isEmpty()) return
+        albumParent = null
+        when (tab) {
+            Tab.RADIO -> {
+                checkChip(null)
+                load("radio:q:${q.lowercase()}", "“$q”") { RadioSource.search(q) }
+            }
+            Tab.FREE -> {
+                checkChip(null)
+                load("free:q:${q.lowercase()}", "“$q”") { ArchiveSource.search(q) }
+            }
+            Tab.LOCAL -> filterLocal(q)
+        }
+    }
+
+    private fun filterLocal(q: String) {
+        if (q.isEmpty()) {
+            showList(localAll, header = getString(R.string.tab_local))
+            return
+        }
+        val ws = words(q)
+        val hits = localAll.filter { t ->
+            val text = (t.title + " " + t.subtitle).lowercase()
+            ws.all { text.contains(it) }
+        }
+        showList(hits, header = "“$q”")
     }
 
     // ---------- Tabs & loading ----------
@@ -183,7 +273,10 @@ class MainActivity : AppCompatActivity() {
     private fun selectTab(newTab: Tab) {
         tab = newTab
         albumParent = null
+        ui.removeCallbacks(typingSearch)
+        suppressWatcher = true
         b.searchInput.setText("")
+        suppressWatcher = false
         b.searchInput.setHint(
             when (newTab) {
                 Tab.RADIO -> R.string.search_radio
@@ -191,59 +284,85 @@ class MainActivity : AppCompatActivity() {
                 Tab.LOCAL -> R.string.search_local
             }
         )
-        when (newTab) {
-            Tab.RADIO -> { buildChips(radioPicks); runPick(radioPicks.first()) }
-            Tab.FREE -> { buildChips(freePicks); runPick(freePicks.first()) }
-            Tab.LOCAL -> { buildChips(emptyList()); openLocal() }
+        val picks = when (newTab) {
+            Tab.RADIO -> radioPicks
+            Tab.FREE -> freePicks
+            Tab.LOCAL -> emptyList()
+        }
+        buildChips(picks)
+
+        // Switching back to a tab shows what it had before, instantly.
+        val saved = tabState[newTab]
+        when {
+            newTab == Tab.LOCAL -> openLocal()
+            saved != null -> {
+                loadJob?.cancel()
+                ++loadSeq
+                b.progress.visibility = View.GONE
+                checkChip(currentPick[newTab])
+                showList(saved.second, header = saved.first)
+            }
+            else -> runPick(currentPick[newTab] ?: picks.first())
         }
     }
 
     private fun buildChips(picks: List<Pick>) {
         b.chips.removeAllViews()
+        chipViews.clear()
         b.chipScroll.visibility = if (picks.isEmpty()) View.GONE else View.VISIBLE
-        picks.forEachIndexed { i, pick ->
+        picks.forEach { pick ->
             val chip = layoutInflater.inflate(R.layout.item_chip, b.chips, false) as Chip
             chip.id = View.generateViewId()
             chip.text = pick.label
             chip.setOnClickListener {
                 albumParent = null
+                ui.removeCallbacks(typingSearch)
+                if (!b.searchInput.text.isNullOrEmpty()) {
+                    suppressWatcher = true
+                    b.searchInput.setText("")
+                    suppressWatcher = false
+                }
+                hideKeyboard()
                 runPick(pick)
             }
             b.chips.addView(chip)
-            if (i == 0) chip.isChecked = true
+            chipViews += pick to chip
         }
         b.chipScroll.scrollTo(0, 0)
     }
 
-    private fun runPick(pick: Pick) = load(pick.label) { pick.load() }
-
-    private fun runSearch() {
-        val q = b.searchInput.text?.toString()?.trim().orEmpty()
-        hideKeyboard()
-        if (q.isEmpty()) return
-        b.chips.clearCheck()
-        albumParent = null
-        when (tab) {
-            Tab.RADIO -> load("“$q”") { RadioSource.search(q) }
-            Tab.FREE -> load("“$q”") { ArchiveSource.search(q) }
-            Tab.LOCAL -> {
-                val hits = localAll.filter {
-                    it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true)
-                }
-                showList(hits, header = "“$q”")
-            }
+    private fun checkChip(pick: Pick?) {
+        if (pick == null) {
+            b.chips.clearCheck()
+            return
         }
+        chipViews.firstOrNull { it.first === pick }?.second?.isChecked = true
     }
 
-    private fun load(header: String, block: () -> List<Track>) {
-        lastLoad = { load(header, block) }
+    private fun runPick(pick: Pick) {
+        currentPick[tab] = pick
+        checkChip(pick)
+        load("${tab.name}:pick:${pick.label}", pick.label) { pick.load() }
+    }
+
+    private fun load(key: String, header: String, force: Boolean = false, block: () -> List<Track>) {
+        lastLoad = { load(key, header, force = true, block = block) }
         loadJob?.cancel()
+        val seq = ++loadSeq
+
+        val hit = cache[key]
+        if (!force && hit != null && System.currentTimeMillis() - hit.first < cacheTtlMs) {
+            b.progress.visibility = View.GONE
+            showList(hit.second, header = header)
+            return
+        }
+
         b.progress.visibility = View.VISIBLE
         b.empty.visibility = View.GONE
-        val seq = ++loadSeq
         loadJob = lifecycleScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { block() }
+                if (result.isNotEmpty()) putCache(key, result)
                 if (seq == loadSeq) showList(result, header = header)
             } catch (e: CancellationException) {
                 throw e
@@ -254,6 +373,12 @@ class MainActivity : AppCompatActivity() {
                 if (seq == loadSeq) b.progress.visibility = View.GONE
             }
         }
+    }
+
+    private fun putCache(key: String, list: List<Track>) {
+        cache.remove(key)
+        cache[key] = System.currentTimeMillis() to list
+        while (cache.size > 40) cache.remove(cache.keys.first())
     }
 
     private fun errorText(e: Exception): String {
@@ -275,6 +400,7 @@ class MainActivity : AppCompatActivity() {
             b.empty.visibility = View.VISIBLE
         } else {
             b.empty.visibility = View.GONE
+            if (albumParent == null && tab != Tab.LOCAL) tabState[tab] = header.orEmpty() to items
         }
     }
 
@@ -289,31 +415,34 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadLocal() = load(getString(R.string.tab_local)) {
-        LocalSource.load(this).also { localAll = it }
+    private fun loadLocal() {
+        if (localAll.isNotEmpty()) showList(localAll, header = getString(R.string.tab_local))
+        // Always refresh in case new songs were added.
+        load("local:all", getString(R.string.tab_local), force = true) {
+            LocalSource.load(this).also { localAll = it }
+        }
     }
 
-    // ---------- Playback ----------
+    // ---------- Albums ----------
 
     private fun onItemClicked(position: Int) {
         val items = adapter.items
         val track = items.getOrNull(position) ?: return
-        if (track.kind == Kind.ALBUM) {
-            openAlbum(track)
-        } else {
-            playQueue(items, position)
-        }
+        if (track.kind == Kind.ALBUM) openAlbum(track) else playQueue(items, position)
     }
 
     private fun openAlbum(album: Track) {
         val parentHeader = b.header.text?.toString().orEmpty()
         val parentItems = adapter.items
         loadJob?.cancel()
-        b.progress.visibility = View.VISIBLE
         val seq = ++loadSeq
+        b.progress.visibility = View.VISIBLE
         loadJob = lifecycleScope.launch {
             try {
-                val tracks = withContext(Dispatchers.IO) { ArchiveSource.tracks(album.uri) }
+                val key = "album:${album.uri}"
+                val tracks = cache[key]?.second
+                    ?: withContext(Dispatchers.IO) { ArchiveSource.tracks(album.uri) }
+                if (tracks.isNotEmpty()) putCache(key, tracks)
                 if (seq != loadSeq) return@launch
                 albumParent = parentHeader to parentItems
                 showList(tracks, getString(R.string.album_empty), header = "◀  ${album.title}")
@@ -328,6 +457,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun closeAlbum() {
+        val parent = albumParent ?: return
+        albumParent = null
+        showList(parent.second, header = parent.first)
+    }
+
+    // ---------- Playback ----------
+
     private fun playQueue(tracks: List<Track>, startIndex: Int) {
         val c = controller
         if (c == null) {
@@ -335,6 +472,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val playable = tracks.filter { it.kind != Kind.ALBUM }
+        if (playable.isEmpty()) return
         val start = playable.indexOf(tracks[startIndex]).coerceAtLeast(0)
         val startPos = if (playable[start].kind == Kind.RADIO) C.TIME_UNSET else 0L
         c.setMediaItems(playable.map { it.toMediaItem() }, start, startPos)
@@ -360,6 +498,45 @@ class MainActivity : AppCompatActivity() {
             .build()
     }
 
+    private fun setupPlayerControls() {
+        b.miniPlayer.setOnClickListener { showNowPlaying() }
+        b.miniPlay.setOnClickListener { togglePlay() }
+        b.miniNext.setOnClickListener { skipNext() }
+        b.miniPrev.setOnClickListener { controller?.seekToPrevious() }
+
+        val np = b.np
+        np.npClose.setOnClickListener { hideNowPlaying() }
+        np.npPlay.setOnClickListener { togglePlay() }
+        np.npNext.setOnClickListener { skipNext() }
+        np.npPrev.setOnClickListener { controller?.seekToPrevious() }
+        np.npShuffle.setOnClickListener {
+            controller?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled }
+        }
+        np.npRepeat.setOnClickListener {
+            controller?.let {
+                it.repeatMode = when (it.repeatMode) {
+                    Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+                    Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                    else -> Player.REPEAT_MODE_OFF
+                }
+            }
+        }
+        np.npSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                if (fromUser) np.npPos.text = formatTime(progress * 1000L)
+            }
+            override fun onStartTrackingTouch(sb: SeekBar) { userSeeking = true }
+            override fun onStopTrackingTouch(sb: SeekBar) {
+                userSeeking = false
+                controller?.seekTo(sb.progress * 1000L)
+            }
+        })
+    }
+
+    private fun skipNext() {
+        controller?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() }
+    }
+
     private fun togglePlay() {
         val c = controller ?: return
         if (c.isPlaying) {
@@ -371,30 +548,133 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateMiniPlayer() {
+    private fun showNowPlaying() {
+        if (controller?.currentMediaItem == null) return
+        val v = b.np.root
+        if (v.visibility == View.VISIBLE) return
+        v.animate().cancel()
+        v.visibility = View.VISIBLE
+        v.alpha = 0f
+        v.translationY = b.root.height * 0.25f
+        v.animate().alpha(1f).translationY(0f).setDuration(220).start()
+        b.np.npTitle.isSelected = true // lets a long title scroll
+        npArtShown = null
+        updatePlayerViews()
+        startTicker()
+    }
+
+    private fun hideNowPlaying() {
+        val v = b.np.root
+        if (v.visibility != View.VISIBLE) return
+        stopTicker()
+        v.animate().cancel()
+        v.animate().alpha(0f).translationY(b.root.height * 0.25f).setDuration(180)
+            .withEndAction { v.visibility = View.GONE }.start()
+    }
+
+    private fun startTicker() {
+        ui.removeCallbacks(ticker)
+        ui.post(ticker)
+    }
+
+    private fun stopTicker() = ui.removeCallbacks(ticker)
+
+    private fun isLive(c: Player): Boolean =
+        c.isCurrentMediaItemLive || c.currentMediaItem?.mediaId?.startsWith("radio:") == true
+
+    /** Refreshes the mini player and, if open, the Now Playing screen. */
+    private fun updatePlayerViews() {
         val c = controller
         val item = c?.currentMediaItem
         if (c == null || item == null) {
             b.miniPlayer.visibility = View.GONE
             adapter.playingId = null
+            if (b.np.root.visibility == View.VISIBLE) hideNowPlaying()
             return
         }
         b.miniPlayer.visibility = View.VISIBLE
         adapter.playingId = item.mediaId
 
         val md = c.mediaMetadata
-        b.miniTitle.text = md.title ?: item.mediaMetadata.title ?: ""
-        b.miniSubtitle.text = when {
-            c.playbackState == Player.STATE_BUFFERING && c.playWhenReady -> getString(R.string.loading)
-            else -> md.artist ?: item.mediaMetadata.artist ?: ""
-        }
-        val showPause = c.isPlaying || (c.playWhenReady && c.playbackState == Player.STATE_BUFFERING)
-        b.miniPlay.setImageResource(if (showPause) R.drawable.ic_pause else R.drawable.ic_play)
-        b.miniPlay.contentDescription = getString(if (showPause) R.string.pause else R.string.play)
+        val title: CharSequence = md.title ?: item.mediaMetadata.title ?: ""
+        val artist: CharSequence = md.artist ?: item.mediaMetadata.artist ?: ""
+        val buffering = c.playbackState == Player.STATE_BUFFERING && c.playWhenReady
+        val showPause = c.isPlaying || buffering
+        val playIcon = if (showPause) R.drawable.ic_pause else R.drawable.ic_play
+        val playLabel = getString(if (showPause) R.string.pause else R.string.play)
+
+        b.miniTitle.text = title
+        b.miniSubtitle.text = if (buffering) getString(R.string.loading) else artist
+        b.miniPlay.setImageResource(playIcon)
+        b.miniPlay.contentDescription = playLabel
 
         val art = item.mediaMetadata.artworkUri
-        if (art != null) b.miniArt.load(art) { placeholder(R.drawable.ic_music); error(R.drawable.ic_music) }
-        else b.miniArt.load(R.drawable.ic_music)
+        if (art == null || art != miniArtShown) {
+            miniArtShown = art
+            if (art != null) b.miniArt.load(art) { placeholder(R.drawable.ic_music); error(R.drawable.ic_music) }
+            else b.miniArt.load(R.drawable.ic_music)
+        }
+
+        if (b.np.root.visibility != View.VISIBLE) return
+        val np = b.np
+        if (np.npTitle.text?.toString() != title.toString()) np.npTitle.text = title
+        np.npArtist.text = if (buffering) getString(R.string.loading) else artist
+        np.npPlay.setImageResource(playIcon)
+        np.npPlay.contentDescription = playLabel
+
+        if (art == null || art != npArtShown) {
+            npArtShown = art
+            if (art != null) {
+                np.npArt.load(art) { crossfade(true); placeholder(R.drawable.ic_music); error(R.drawable.ic_music) }
+            } else {
+                np.npArt.load(R.drawable.ic_music)
+            }
+        }
+
+        val on = ContextCompat.getColor(this, R.color.brand)
+        val off = ContextCompat.getColor(this, R.color.text_secondary)
+        ImageViewCompat.setImageTintList(np.npShuffle, ColorStateList.valueOf(if (c.shuffleModeEnabled) on else off))
+        np.npRepeat.setImageResource(
+            if (c.repeatMode == Player.REPEAT_MODE_ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat
+        )
+        ImageViewCompat.setImageTintList(np.npRepeat, ColorStateList.valueOf(if (c.repeatMode == Player.REPEAT_MODE_OFF) off else on))
+        np.npNext.alpha = if (c.hasNextMediaItem()) 1f else 0.35f
+        updateProgress()
+    }
+
+    private fun updateProgress() {
+        val c = controller ?: return
+        if (b.np.root.visibility != View.VISIBLE) return
+        val np = b.np
+        if (isLive(c)) {
+            np.npSeek.isEnabled = false
+            np.npSeek.max = 1
+            np.npSeek.progress = 1
+            np.npPos.text = "● " + getString(R.string.live)
+            np.npDur.text = ""
+            return
+        }
+        val dur = c.duration
+        val known = dur != C.TIME_UNSET && dur > 0
+        np.npSeek.isEnabled = known
+        if (known) {
+            np.npSeek.max = (dur / 1000).toInt().coerceAtLeast(1)
+            np.npDur.text = formatTime(dur)
+        } else {
+            np.npDur.text = "--:--"
+        }
+        if (!userSeeking) {
+            np.npSeek.progress = (c.currentPosition / 1000).toInt()
+            np.npPos.text = formatTime(c.currentPosition)
+        }
+    }
+
+    private fun formatTime(ms: Long): String {
+        val total = (ms / 1000).coerceAtLeast(0)
+        val h = total / 3600
+        val m = (total % 3600) / 60
+        val s = total % 60
+        return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
     }
 
     private fun hideKeyboard() {
